@@ -5,7 +5,7 @@
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
 use crate::model::{Change, Model, LIKED, MAX_ROWS, PREMIUM};
 use crate::rle::{self, Decoder, HEADER};
-use cmf_wp2_app::{Api, Event, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, Event, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::dial::{Act, Dial, Key};
 use cmf_wp2_ui::repeat::Repeat;
@@ -25,6 +25,8 @@ fn model() -> &'static mut Model {
     unsafe { &mut *core::ptr::addr_of_mut!(MODEL) }
 }
 
+/// A finger moved this far (px) is a drag, not a tap.
+const DRAG: i32 = 14;
 const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
 /// Spotify's green, black on it, a dark green for rings and the track
 const RED: Rgb = Rgb(0x1E, 0xD7, 0x60);
@@ -144,6 +146,8 @@ struct Ui {
     sym: bool,
     pressed: Option<K>,
     down: Option<(i32, i32)>,
+    /// the list dragged under the finger: its scroll when the drag began
+    drag: Option<i32>,
     motor: Motor,
     dial: Dial,
     /// delete held on the keys: it repeats
@@ -726,6 +730,7 @@ impl Ui {
             TOUCH_DOWN => {
                 let (x, y) = (i32::from(e.x), i32::from(e.y));
                 self.down = Some((x, y));
+                self.drag = None;
                 if self.screen == Screen::Dial {
                     if (70..160).contains(&y) && (x - C).abs() < 150 {
                         // the typed text: back to the keys
@@ -774,9 +779,38 @@ impl Ui {
                 self.dial_act(a);
                 false
             }
+            // the list goes with the finger (a frame per move: the loader keeps only the latest point)
+            TOUCH_MOVE if self.screen == Screen::List => {
+                let Some((_, y0)) = self.down else { return false };
+                let dy = i32::from(e.y) - y0;
+                if self.drag.is_none() && dy.abs() <= DRAG {
+                    return false;
+                }
+                let from = *self.drag.get_or_insert(self.scroll);
+                let next = (from - dy).clamp(0, self.list_max());
+                let moved = next != self.scroll;
+                self.scroll = next;
+                moved
+            }
             TOUCH_UP => {
                 self.rep.stop();
                 let Some((x, y)) = self.down.take() else { return false };
+                // a drag scrolls, it never plays what is under the finger
+                if let Some(from) = self.drag.take() {
+                    if (e.x, e.y) != (0, 0) && self.screen == Screen::List {
+                        self.scroll = (from - (i32::from(e.y) - y)).clamp(0, self.list_max());
+                    }
+                    return true;
+                }
+                // a finger that moved (an older loader: no moves; a swipe anywhere) is no tap
+                let (ux, uy) = (i32::from(e.x), i32::from(e.y));
+                if (ux, uy) != (0, 0) && ((ux - x).abs() > DRAG || (uy - y).abs() > DRAG) {
+                    if self.screen == Screen::List {
+                        self.scroll = (self.scroll - (uy - y)).clamp(0, self.list_max());
+                        return true;
+                    }
+                    return false;
+                }
                 match self.screen {
                     Screen::Now => self.now_tap(x, y),
                     Screen::List => self.list_tap(x, y),
@@ -970,6 +1004,8 @@ const _: () = assert!(MAX_ROWS <= 255);
 
 fn main(api: &'static Api) -> i32 {
     api.own_back(true);
+    // the lists scroll under the finger as it moves
+    api.touch_moves(true);
     cmf_wp2_ui::logo::load(app_icon_bytes());
     let mut ui = Ui {
         api,
@@ -984,6 +1020,7 @@ fn main(api: &'static Api) -> i32 {
         sym: false,
         pressed: None,
         down: None,
+        drag: None,
         motor: Motor::new(api),
         dial: Dial::new(),
             rep: Repeat::new(),

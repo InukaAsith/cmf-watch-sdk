@@ -1192,13 +1192,13 @@ impl Ui {
         &model().results[self.sel.min(PICKED)]
     }
 
-    /// The open place on the map, round it.
+    /// The open place on the map, round it, at the zoom the crown set (only the crown zooms: opening a place doesn't).
     fn place_view(&self) -> View {
         let sc = scene();
         View {
             at: self.place_at.unwrap_or(sc.centre),
             screen: (C, PLACE_Y),
-            k: HOME_K[4],
+            k: HOME_K[usize::from(self.zoom)],
             heading: 0,
         }
     }
@@ -2002,7 +2002,7 @@ impl Ui {
         model().open(i);
         self.send(&[b'I', i as u8]);
         self.go(Screen::Place);
-        self.want_more(model().results[i].at, HOME_K[4]);
+        self.want_more(model().results[i].at, HOME_K[usize::from(self.zoom)]);
     }
 
     /// A place on the map (a pin tapped; a dropped pin: no name) opened as `PICKED`.
