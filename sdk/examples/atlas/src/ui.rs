@@ -2562,6 +2562,8 @@ fn main(api: &'static Api) -> i32 {
     api.own_back(true);
     // the map follows the finger as it moves (an older loader: on the lift)
     api.touch_moves(true);
+    // whole frames to the panel: the map is cleared and drawn again each frame (it flickered while moving)
+    let _ = api.whole_frames(true);
     ui.draw();
     ui.send(b"R");
     // the map is asked for with the hello too: a phone that is awake answers both

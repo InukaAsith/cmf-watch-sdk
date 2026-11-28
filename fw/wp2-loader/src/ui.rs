@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use wp2_core::gfx::{self, Canvas, H, W};
 use wp2_core::heap::{self, FB};
 use wp2_core::layout::E_NOMEM;
@@ -24,6 +24,14 @@ type Obj = *mut c_void;
 pub static PENDING: AtomicU32 = AtomicU32::new(gfx::EMPTY);
 // boxes present() (or launch: FULL) published since the tick took the last one
 pub static PUBLISHED: AtomicU32 = AtomicU32::new(gfx::EMPTY);
+
+// FRAMES (docs/abi-1.4.md, "Whole frames"): the app's back buffer (null: it draws into the panel's), and the box
+// its last present() asked the UI thread to copy from it (EMPTY: copied). The app thread sets COPY and waits; the UI
+// thread copies before LVGL draws, so LVGL never reads a frame half drawn (a map cleared and drawn again flickered).
+static BACK: AtomicPtr<u8> = AtomicPtr::new(null_mut());
+static COPY: AtomicU32 = AtomicU32::new(gfx::EMPTY);
+/// how long present() waits for the copy (the UI thread may be held up: screen off)
+const COPY_WAIT_MS: u32 = 60;
 
 // e2e counters (tests/test_demo_e2e.py): presents, flushes, flushed bytes, invalidated pixels
 #[repr(C)]
@@ -145,7 +153,93 @@ pub fn delete() {
 }
 
 pub fn invalidate() {
+    // UI thread: the app's latest frame first
+    copy_back(gfx::FULL);
     flush(gfx::FULL);
+}
+
+/// App thread (FRAMES record): a back buffer on (`-12`: no memory for it, the app goes on drawing into the panel's)
+/// or off.
+pub fn frames(on: bool) -> i32 {
+    let fb = ui().fb;
+    if fb.is_null() {
+        return E_NOMEM;
+    }
+    if on {
+        if BACK.load(Ordering::Acquire).is_null() {
+            let b = heap::alloc(FB, FB_BYTES, 0x40);
+            if b.is_null() {
+                return E_NOMEM;
+            }
+            // what the panel shows, drawn on from here
+            unsafe { core::ptr::copy_nonoverlapping(fb, b, FB_BYTES as usize) };
+            BACK.store(b, Ordering::Release);
+        }
+    } else {
+        wait_copied();
+        let b = BACK.swap(null_mut(), Ordering::AcqRel);
+        if !b.is_null() {
+            // the panel's buffer gets the last frame
+            unsafe { core::ptr::copy_nonoverlapping(b, fb, FB_BYTES as usize) };
+            unsafe { heap::free(FB, b) };
+            mark(gfx::FULL);
+        }
+    }
+    0
+}
+
+/// The app stopped (UI thread, its thread gone): the back buffer freed.
+pub fn frames_stop() {
+    COPY.store(gfx::EMPTY, Ordering::Release);
+    let b = BACK.swap(null_mut(), Ordering::AcqRel);
+    if !b.is_null() {
+        unsafe { heap::free(FB, b) };
+    }
+}
+
+/// App thread, present(): with a back buffer, `b` copied to the panel's by the UI thread before this returns
+/// (false: no back buffer, the caller publishes `b` itself).
+pub fn present_back(b: u32) -> bool {
+    if BACK.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    if b != gfx::EMPTY {
+        let _ = COPY.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(gfx::merge(c, b)));
+        wait_copied();
+    }
+    true
+}
+
+fn wait_copied() {
+    let t = crate::app::millis();
+    while COPY.load(Ordering::Acquire) != gfx::EMPTY && crate::app::millis().wrapping_sub(t) < COPY_WAIT_MS {
+        stock!(OS_SLEEP, fn(u32))(1);
+    }
+}
+
+/// UI thread, each tick: the box present() asked for, from the back buffer to the panel's; returns it to flush.
+pub fn take_copy() -> u32 {
+    let c = COPY.load(Ordering::Acquire);
+    if c == gfx::EMPTY {
+        return c;
+    }
+    copy_back(c);
+    COPY.store(gfx::EMPTY, Ordering::Release);
+    c
+}
+
+fn copy_back(b: u32) {
+    let back = BACK.load(Ordering::Acquire);
+    let fb = ui().fb;
+    let Some([x0, y0, x1, y1]) = gfx::area(b) else { return };
+    if back.is_null() || fb.is_null() {
+        return;
+    }
+    let n = (x1 + 1 - x0) * 2;
+    for y in y0..=y1 {
+        let at = (y * W + x0) * 2;
+        unsafe { core::ptr::copy_nonoverlapping(back.add(at), fb.add(at), n) };
+    }
 }
 
 // Writes rows y0..=y1 of the box back from the PSRAM cache, then invalidates the box (the image is at 0, 0).
@@ -169,8 +263,11 @@ pub fn mark(b: u32) {
     PENDING.store(gfx::merge(PENDING.load(Ordering::Relaxed), b), Ordering::Relaxed);
 }
 
+/// What the app draws into: its back buffer (FRAMES), else the panel's.
 pub fn canvas() -> Canvas<'static> {
-    Canvas { px: unsafe { core::slice::from_raw_parts_mut(ui().fb as *mut u16, W * H) } }
+    let back = BACK.load(Ordering::Acquire);
+    let px = if back.is_null() { ui().fb } else { back };
+    Canvas { px: unsafe { core::slice::from_raw_parts_mut(px as *mut u16, W * H) } }
 }
 
 pub fn event_code(e: *mut c_void) -> u32 {

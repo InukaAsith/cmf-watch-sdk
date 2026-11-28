@@ -129,6 +129,7 @@ pub fn stop_app() {
     svc::stop();
     // LVGL keeps no object, callback or font of the app once its block is gone
     crate::storage::stop();
+    ui::frames_stop();
     lv::teardown();
     crate::menu::lv::clear_app_icons();
     let ram = stub_ram();
@@ -217,6 +218,10 @@ extern "C" fn present() {
     ui::count_present();
     if !paused() {
         let b = ui::PENDING.swap(gfx::EMPTY, Ordering::Relaxed);
+        // a back buffer: copied whole by the UI thread before this returns, flushed with it
+        if ui::present_back(b) {
+            return;
+        }
         let _ = ui::PUBLISHED.fetch_update(Ordering::Release, Ordering::Relaxed, |p| Some(gfx::merge(p, b)));
     }
 }

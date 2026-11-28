@@ -11,7 +11,9 @@ in runs/atlas/.
 """
 import asyncio, threading, unittest
 
+from tests.e2e import harness
 from tests.e2e.harness import E2E, installed, open_app, swipe
+from wp2apps import firmware
 from tests.test_demo_e2e import save_png
 from tests.test_throughput_e2e import bind
 from wp2apps import paths
@@ -22,6 +24,7 @@ sys.path.insert(0, str(paths.ROOT / "hosts"))
 import atlashost  # noqa: E402
 
 OUT = paths.ROOT / "runs" / "atlas"
+LOADER_ELF = paths.ROOT / "fw/target/thumbv7em-none-eabi/release/wp2-loader"
 # atlas ui.rs: Home's buttons, Find's Search, the QWERTY keys (Spotify's layout), the sheet, Directions, the Drive way,
 # the first route, Start, Exit
 TOP_EDGE, ME, SEARCH, FIND_SEARCH = (233, 30), (402, 233), (233, 412), (149, 97)
@@ -52,6 +55,8 @@ class AtlasTest(unittest.TestCase):
         with installed(["loader", "atlas"], name="atlas") as (emu, port):
             key = asyncio.run(bind(port))
             open_app(emu, 0)
+            # whole frames (FRAMES): the loader gave Maps a back buffer
+            back_at = harness.u32(emu, firmware.STUB_RAM + harness.LOADER_BLOCK_OFF) + harness.symbol(LOADER_ELF, "ui::BACK")
 
             def host():
                 async def run():
@@ -82,6 +87,7 @@ class AtlasTest(unittest.TestCase):
             self.assertNotEqual(emu.frame()[2], moved, "back to us")
 
             # a swipe moves the map with the finger (no tap, no long press: the home map stays, nothing opens)
+            self.assertNotEqual(harness.u32(emu, back_at), 0, "Maps draws into a back buffer")
             swiped_from = emu.frame()[2]
             emu.send("t 1 300 300", "t 1 260 280", "t 1 220 260", pause=0.7)
             # moving (TOUCH_MOVE): the map is already where the finger took it, before the lift

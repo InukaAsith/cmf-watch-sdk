@@ -396,7 +396,9 @@ mod view {
             m.failed = None;
             restore(row);
         }
-        ui::flush(ui::PUBLISHED.swap(wp2_core::gfx::EMPTY, Ordering::Acquire));
+        // (a back buffer's frame: copied to the panel's now, before LVGL draws from it)
+        let copied = ui::take_copy();
+        ui::flush(wp2_core::gfx::merge(ui::PUBLISHED.swap(wp2_core::gfx::EMPTY, Ordering::Acquire), copied));
     }
 
     // The stock exempts its own workout views from "return to watch face"; an app gets the same while it runs. Before

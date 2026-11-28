@@ -1638,6 +1638,8 @@ fn main(api: &'static Api) -> i32 {
     api.own_back(true);
     // the map follows the finger as it moves (an older loader: on the lift)
     api.touch_moves(true);
+    // whole frames to the panel: the map is cleared and drawn again each frame (it flickered while moving)
+    let _ = api.whole_frames(true);
     ui.load_pack();
     // the watch's own GPS while the app is open (the loader turns it off on every way out)
     ui.gps_on = api.gps(true) >= 0;

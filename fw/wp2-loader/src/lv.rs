@@ -160,6 +160,10 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
         crate::app::MOVES.store(on, Ordering::Release);
         return 0;
     }
+    // FRAMES: draws into a back buffer, whole frames to the panel (ui.rs)
+    if let Some(on) = lvcmd::frames(sl) {
+        return crate::ui::frames(on);
+    }
     // SENSOR (heart rate, GPS) needs no LVGL: a canvas app sends it too, and it must not make the root
     if let Some((sensor, on)) = lvcmd::sensor(sl) {
         if sensor == wp2_core::gps::SENSOR_GPS {

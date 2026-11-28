@@ -74,6 +74,11 @@ pub static STATUS_OFF: &[u8] = &[0x1C, 1, 0, 0, 0];
 pub static MOVES_ON: &[u8] = &[0x1D, 1, 0, 0, 1];
 #[doc(hidden)]
 pub static MOVES_OFF: &[u8] = &[0x1D, 1, 0, 0, 0];
+/// FRAMES records (docs/abi-1.4.md, "Whole frames").
+#[doc(hidden)]
+pub static FRAMES_ON: &[u8] = &[0x1E, 1, 0, 0, 1];
+#[doc(hidden)]
+pub static FRAMES_OFF: &[u8] = &[0x1E, 1, 0, 0, 0];
 
 /// The latest GPS fix as the watch parsed it (docs/abi-1.4.md, "GPS"). Personal data: show it, record it on the
 /// watch if the user asked for that, but never log it or send it unasked.
@@ -341,6 +346,18 @@ impl Api {
             return -22;
         }
         let r = if on { MOVES_ON } else { MOVES_OFF };
+        (self.lv_submit)(r.as_ptr(), r.len())
+    }
+
+    /// `true`: only whole frames reach the panel. The draw calls go to a back buffer the loader copies to the panel's
+    /// at each [`show`](Api::show) (which waits for it, at most a frame), so a screen cleared and drawn again (a map
+    /// moving under the finger) never shows half drawn. It takes another 434 KB of the watch's UI memory: `0`, or `-12`
+    /// when that isn't free (the app draws as before), `-22` on a loader before 2026-11-29.
+    pub fn whole_frames(&self, on: bool) -> i32 {
+        if self.abi_minor < 2 {
+            return -22;
+        }
+        let r = if on { FRAMES_ON } else { FRAMES_OFF };
         (self.lv_submit)(r.as_ptr(), r.len())
     }
 

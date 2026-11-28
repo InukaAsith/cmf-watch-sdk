@@ -481,3 +481,19 @@ always has room for the TOUCH_UP. TOUCH_DOWN and TOUCH_UP set the point too, so 
 `BUTTON`'s `x` tells the crown press (0) from the right swipe (`FROM_SWIPE`, 1). An app that owns back can call
 `Api::swipe_back(false)`: `Api::event` then drops the swipe's BUTTON, and only the crown press is back. The loader
 still sees the swipe's BUTTON read (CONSUMED), so a hung app is still stopped by it (`escape_due`).
+
+## Whole frames (loader of 2026-11-29, no ABI bump)
+
+The panel's framebuffer is the image LVGL draws from on the UI thread, while the app thread draws into it: a screen
+cleared and drawn again (a map moving under the finger) showed half drawn whenever LVGL read it mid-frame. An app
+can ask for a back buffer: `Api::whole_frames(on: bool) -> i32`, `0`, `-12` when the UI heap has no second 434 KB
+(the app draws as before), `-22` on an older loader. A FRAMES record alone in an `lv_submit` batch:
+
+```text
+[0x1E, 1, 0, 0, on u8]   on: 0 off (every launch), 1 back buffer
+```
+
+With it, the draw calls write the back buffer (it starts as a copy of the panel's). `present()` hands its dirty box to
+the UI thread (`ui::COPY`) and waits, 60 ms at most, until the tick has copied those rows into the panel's buffer and
+invalidated them: LVGL only ever reads whole frames. A resume copies the whole back buffer. Off copies the last frame
+across and frees it; stopping the app frees it.
