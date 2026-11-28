@@ -65,6 +65,8 @@ struct Ui {
     at: Option<(i16, i16)>,
     /// a finger down on the map view: where, and the map's middle then
     grab: Option<((i32, i32), (i16, i16))>,
+    /// when the finger last lifted: crown steps this soon after are the drag's
+    lifted: u32,
 }
 
 /// The ✕ at the bottom: stops the route (tapped twice), or leaves the arrival.
@@ -83,7 +85,7 @@ const FRAME_MS: u32 = 80;
 
 fn main(api: &'static Api) -> i32 {
     cmf_wp2_ui::logo::load(app_icon_bytes());
-    let mut ui = Ui { api, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false, at: None, grab: None };
+    let mut ui = Ui { api, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false, at: None, grab: None, lifted: 0 };
     // the button is ours: back from the keyboard or the list (else the loader stops the app a second later)
     api.own_back(true);
     // the map view moves under the finger, a whole frame at a time (no flicker)
@@ -269,7 +271,9 @@ fn main(api: &'static Api) -> i32 {
                     }
                 }
             }
-            TOUCH_UP => ui.grab = None,
+            TOUCH_UP => (ui.grab, ui.lifted) = (None, api.now()),
+            // the watch turns some finger drags into crown steps: none while a finger is on the screen or just lifted
+            CROWN if ui.grab.is_some() || api.now().wrapping_sub(ui.lifted) < 300 => {}
             CROWN if ui.map => {
                 let z = (ui.zoom as i32 + e.delta.signum() as i32).clamp(0, ZOOMS.len() as i32 - 1) as usize;
                 if z != ui.zoom {

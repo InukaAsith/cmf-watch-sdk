@@ -124,6 +124,8 @@ const WIDE_OUT: i32 = 80;
 /// A scene this wide (half side, m) is a wide one.
 const WIDE_R: i32 = 2000;
 const HOME_ZOOMS: u8 = HOME_K.len() as u8;
+/// Crown steps this soon after a lift are the drag's, not a turn.
+const CROWN_QUIET_MS: u32 = 300;
 /// The route's steps up close.
 const STEP_K: i32 = 208;
 // --- Route
@@ -400,6 +402,8 @@ struct Ui {
     hold: Option<(i32, i32, u32)>,
     /// the home map dragged under the finger: its centre when the drag began
     pan: Option<(i32, i32)>,
+    /// when the finger last lifted (CROWN_QUIET_MS)
+    lifted: u32,
     /// a pin dropped by a long press (frame metres)
     dropped: Option<(i32, i32)>,
     /// the open place on the map (frame metres); None: the scene's centre (a map asked round it)
@@ -1914,6 +1918,7 @@ impl Ui {
     }
 
     fn up(&mut self, x: i32, y: i32) {
+        self.lifted = self.api.now();
         self.rep.stop();
         self.me_down = None;
         let Some((x0, y0, t0)) = self.hold.take() else {
@@ -2579,6 +2584,7 @@ fn main(api: &'static Api) -> i32 {
         area: false,
         hold: None,
         pan: None,
+        lifted: 0,
         dropped: None,
         place_at: None,
         place_back: Screen::Home,
@@ -2661,6 +2667,8 @@ fn main(api: &'static Api) -> i32 {
             TOUCH_DOWN => ui.down(i32::from(e.x), i32::from(e.y)),
             TOUCH_UP => ui.up(i32::from(e.x), i32::from(e.y)),
             TOUCH_MOVE => ui.moved(i32::from(e.x), i32::from(e.y)),
+            // the watch turns some finger drags into crown steps: none while a finger is on the screen or just lifted
+            CROWN if ui.hold.is_some() || api.now().wrapping_sub(ui.lifted) < CROWN_QUIET_MS => {}
             CROWN => ui.crown(i32::from(e.delta).signum()),
             MESSAGE => ui.messages(&mut ask),
             GPS => ui.gps_event(),

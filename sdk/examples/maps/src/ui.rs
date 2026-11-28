@@ -34,6 +34,8 @@ use trip::Trip;
 cmf_wp2_app::entry!(main);
 cmf_wp2_app::app_icon!();
 
+/// Crown steps this soon after a lift are the drag's, not a turn.
+const CROWN_QUIET_MS: u32 = 300;
 const W: u16 = 0xFFFF;
 const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
 const RED: Rgb = Rgb(0xD7, 0x19, 0x21);
@@ -160,6 +162,8 @@ struct Ui {
     sheet: ((i32, i32), Option<usize>),
     list_top: usize,
     down: Option<(i32, i32, u32)>,
+    /// when the finger last lifted: crown steps this soon after are the drag's (CROWN_QUIET_MS)
+    lifted: u32,
     held: bool,
     /// the map dragged under the finger: its centre when the drag began
     pan: Option<(i32, i32)>,
@@ -1216,6 +1220,8 @@ impl Ui {
         match e.kind {
             GPS => self.gps(),
             MESSAGE => self.messages(),
+            // the watch turns some finger drags into crown steps: none while a finger is on the screen or just lifted
+            CROWN if self.down.is_some() || now.wrapping_sub(self.lifted) < CROWN_QUIET_MS => {}
             CROWN if self.screen == Screen::Map && self.loading.is_none() => {
                 let z = (self.zoom as i32 + i32::from(e.delta).signum()).clamp(0, ZOOMS.len() as i32 - 1) as usize;
                 if z != self.zoom {
@@ -1252,6 +1258,7 @@ impl Ui {
                 }
             }
             TOUCH_UP => {
+                self.lifted = now;
                 let Some((x, y, _)) = self.down.take() else { return };
                 let pan = self.pan.take();
                 if self.held || self.loading.is_some() {
@@ -1614,6 +1621,7 @@ fn main(api: &'static Api) -> i32 {
         sheet: ((0, 0), None),
         list_top: 0,
         down: None,
+        lifted: 0,
         held: false,
         pan: None,
         note: [0; 48],
