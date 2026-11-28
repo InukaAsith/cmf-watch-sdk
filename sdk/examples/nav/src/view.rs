@@ -40,7 +40,6 @@ pub const NOW: Pattern = Pattern::new(&[
 pub const RECENTER: (i32, i32, i32) = (398, 250, 32);
 
 /// A tap on the recenter button.
-#[inline(never)]
 pub fn on_recenter(x: i32, y: i32) -> bool {
     (x - RECENTER.0).pow(2) + (y - RECENTER.1).pow(2) <= (RECENTER.2 + 10).pow(2)
 }
@@ -53,7 +52,6 @@ pub fn on_turn_pill(x: i32, y: i32) -> bool {
 
 /// The frame metres a drag of (dx, dy) px moves the heading-up map view's middle by, at `k` px per metre × 256: the
 /// map goes with the finger, so its middle goes the other way (subtract this from it).
-#[inline(never)]
 pub fn drag_world(heading: u16, k: i32, dx: i32, dy: i32) -> (i32, i32) {
     let a = (u32::from(heading) * 65536 / 360) as u16;
     let (c, s) = (cos(a), sin(a));

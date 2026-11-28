@@ -456,10 +456,8 @@ impl Ui {
             (x.clamp(-32000, 32000) as i16).to_le_bytes(),
             (y.clamp(-32000, 32000) as i16).to_le_bytes(),
         );
-        let m = [b'H', id, here, x[0], x[1], y[0], y[1], 1];
-        // a close map as before (7 bytes); wide: one more
-        let mut m = m;
-        m[7] = self.wide;
+        // a close map as before (7 bytes); wide or far: one more (1, 2)
+        let m = [b'H', id, here, x[0], x[1], y[0], y[1], self.wide];
         self.send(&m[..if self.wide > 0 { 8 } else { 7 }]);
     }
 
@@ -863,7 +861,7 @@ impl Ui {
             DictOut::Redraw => self.draw(),
             DictOut::Done | DictOut::Cancel => {
                 if o == DictOut::Done {
-                    let t = self.dict.text().trim().trim_end_matches('.');
+                    let t = self.dict.text().trim_matches(|c: char| c == ' ' || c == '\n').trim_end_matches('.');
                     if self.n_query > 0 && self.query[self.n_query - 1] != b' ' && self.n_query < QUERY && !t.is_empty() {
                         self.query[self.n_query] = b' ';
                         self.n_query += 1;
@@ -1636,7 +1634,6 @@ impl Ui {
     // --- input
 
     /// The navigation map near its scene's edge: the next one round its middle (we, or where it was dragged).
-    #[inline(never)]
     fn nav_more(&mut self) {
         if self.nav_map {
             let n = nav();
