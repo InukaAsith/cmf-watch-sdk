@@ -15,3 +15,7 @@ panic = "abort"
 opt-level = "s"
 lto = true
 codegen-units = 1
+
+# Maps is at the 128 KiB limit: built for size (its drawing has nothing to vectorise on the Cortex-M4)
+[profile.release.package.atlas]
+opt-level = "z"

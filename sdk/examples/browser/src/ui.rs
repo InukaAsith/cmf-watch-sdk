@@ -23,7 +23,7 @@ use crate::keys::{Keys, Tap};
 use crate::long::{self, Long};
 use crate::page::{self, Page};
 use crate::rle::{self, Decoder, Status};
-use cmf_wp2_app::{Api, Event, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, Event, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::dial::Act;
 use cmf_wp2_ui::draw::{arc, disc, rrect};
@@ -122,6 +122,8 @@ struct Ui {
     field: bool,
     scroll: i32,
     down: Option<(i32, i32)>,
+    /// a drag up or down under way: how far it has scrolled (px)
+    dragged: Option<i32>,
     note: [u8; 80],
     n_note: usize,
     recent: [([u8; 48], usize); RECENT],
@@ -166,6 +168,8 @@ fn main(api: &'static Api) -> i32 {
     // before the page store takes the icon's memory
     cmf_wp2_ui::logo::load(app_icon_bytes());
     api.own_back(true);
+    // pages scroll under the finger as it moves
+    api.touch_moves(true);
     api.keep_screen_on(true);
     // the app's state in its own memory, not on the 8 KB stack (an overflow there takes the watch down)
     static mut UI: core::mem::MaybeUninit<Ui> = core::mem::MaybeUninit::uninit();
@@ -177,6 +181,7 @@ fn main(api: &'static Api) -> i32 {
         field: false,
         scroll: 0,
         down: None,
+        dragged: None,
         note: [0; 80],
         n_note: 0,
         recent: [([0; 48], 0); RECENT],
@@ -269,6 +274,7 @@ fn main(api: &'static Api) -> i32 {
                 ui.draw();
             }
             TOUCH_DOWN => ui.touch_down(e),
+            TOUCH_MOVE => ui.touch_move(e),
             TOUCH_UP => {
                 ui.keys.rep.stop();
                 ui.touch_up(e);
@@ -789,6 +795,7 @@ impl Ui {
         let (x, y) = (i32::from(e.x), i32::from(e.y));
         self.down = Some((x, y));
         self.down_at = self.api.now();
+        self.dragged = None;
         if self.screen != Screen::Keys {
             return;
         }
@@ -870,6 +877,28 @@ impl Ui {
         self.set_note(b"Loading\xE2\x80\xA6");
     }
 
+    /// The finger moving on a page or the reader: past DRAG up or down, the page goes with it.
+    fn touch_move(&mut self, e: Event) {
+        let Some((_, y)) = self.down else { return };
+        if !matches!(self.screen, Screen::Reader | Screen::Page) || self.video {
+            return;
+        }
+        let dy = i32::from(e.y) - y;
+        if self.dragged.is_none() && dy.abs() <= DRAG {
+            return;
+        }
+        self.scroll_drag(dy - self.dragged.unwrap_or(0));
+        self.dragged = Some(dy);
+    }
+
+    fn scroll_drag(&mut self, dy: i32) {
+        if self.screen == Screen::Reader {
+            self.scroll_by(-dy)
+        } else {
+            self.page_scroll(-dy)
+        }
+    }
+
     fn touch_up(&mut self, e: Event) {
         let Some((x, y)) = self.down.take() else { return };
         if self.screen == Screen::Keys {
@@ -880,7 +909,18 @@ impl Ui {
             return;
         }
         let dy = i32::from(e.y) - y;
+        // dragged with the moves: the rest of the way, never a tap
+        if let Some(done) = self.dragged.take() {
+            if e.y != 0 {
+                self.scroll_drag(dy - done);
+            }
+            return;
+        }
         let dragged = dy.abs() > DRAG && e.y != 0;
+        // a finger that moved across is no tap either
+        if !dragged && e.y != 0 && (i32::from(e.x) - x).abs() > DRAG {
+            return;
+        }
         match self.screen {
             Screen::Start if !dragged && self.api.now().wrapping_sub(self.down_at) >= HOLD_MS => self.start_hold(y),
             Screen::Start if !dragged => self.start_tap(x, y),

@@ -255,19 +255,13 @@ impl Api {
     }
 
     pub fn event(&self, timeout_ms: u32) -> Option<Event> {
-        let start = self.now();
         loop {
             let mut event = Event::default();
-            let left = match timeout_ms {
-                u32::MAX => u32::MAX,
-                t => t.saturating_sub(self.now().wrapping_sub(start)),
-            };
-            let got = (self.next_event)(&mut event, left).then_some(event)?;
-            // the back swipe, off (swipe_back(false)): as if it never came
-            if got.kind == BUTTON && got.x == FROM_SWIPE && !SWIPE_BACK.load(Ordering::Relaxed) {
-                continue;
+            let got = (self.next_event)(&mut event, timeout_ms).then_some(event)?;
+            // the back swipe, off (swipe_back(false)): as if it never came (the wait starts again: a swipe is rare)
+            if got.kind != BUTTON || got.x != FROM_SWIPE || SWIPE_BACK.load(Ordering::Relaxed) {
+                return Some(got);
             }
-            return Some(got);
         }
     }
 

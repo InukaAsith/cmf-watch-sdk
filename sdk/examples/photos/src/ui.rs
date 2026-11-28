@@ -7,7 +7,7 @@
 
 use crate::proto::{thumb_name, Gallery, MAX};
 use crate::rle::{self, Decoder, Status, HEADER};
-use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::draw::{arc, disc, rrect};
 use cmf_wp2_ui::font::{self, fitted};
@@ -192,6 +192,8 @@ struct Ui {
     inc: Incoming,
     save_list: bool,
     down: Option<(i32, i32)>,
+    /// the gallery dragged up or down: how far it has scrolled (px)
+    dragged: Option<i32>,
     motor: Motor,
 }
 
@@ -778,11 +780,29 @@ impl Ui {
                 // the crown goes through the pictures
                 Screen::Viewer => self.step(i32::from(e.delta)),
             },
-            TOUCH_DOWN => self.down = Some((i32::from(e.x), i32::from(e.y))),
+            TOUCH_DOWN => {
+                self.down = Some((i32::from(e.x), i32::from(e.y)));
+                self.dragged = None;
+            }
+            TOUCH_MOVE if self.screen == Screen::Gallery => {
+                let Some((_, y)) = self.down else { return false };
+                let dy = i32::from(e.y) - y;
+                if self.dragged.is_some() || dy.abs() > DRAG {
+                    self.scroll_by(self.dragged.unwrap_or(0) - dy);
+                    self.dragged = Some(dy);
+                }
+            }
             TOUCH_UP => {
                 let Some((x, y)) = self.down.take() else { return false };
                 let (dx, dy) = (i32::from(e.x) - x, i32::from(e.y) - y);
                 match self.screen {
+                    // dragged with the moves: the rest of the way, never a tap
+                    Screen::Gallery if self.dragged.is_some() => {
+                        if e.y != 0 {
+                            self.scroll_by(self.dragged.unwrap_or(0) - dy);
+                        }
+                        self.dragged = None;
+                    }
                     Screen::Gallery => {
                         if dy.abs() > DRAG {
                             self.scroll_by(-dy);
@@ -843,10 +863,13 @@ fn main(api: &'static Api) -> i32 {
         inc: Incoming { name: [0; 20], nlen: 0, len: 0, on: false },
         save_list: false,
         down: None,
+        dragged: None,
         motor: Motor::new(api),
     };
     // the button is ours: back from a picture; from the gallery it leaves the app
     api.own_back(true);
+    // the gallery scrolls under the finger as it moves
+    api.touch_moves(true);
     // back is the crown press: the right swipe moves what is under the finger
     // no keyboard here: the right swipe is never back (only the crown press)
     api.swipe_back(false);

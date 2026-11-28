@@ -1243,6 +1243,14 @@ impl Ui {
                 self.follow = false;
                 self.dirty = true;
             }
+            // the drive map too (its own middle: the overview's stays)
+            TOUCH_MOVE if self.screen == Screen::Drive && !self.trip.turn_view => {
+                let Some((x, y, _)) = self.down else { return };
+                let (dx, dy) = (i32::from(e.x) - x, i32::from(e.y) - y);
+                if self.pan.is_some() || dx.abs() + dy.abs() > DRAG {
+                    self.pan = Some(self.drive_drag(self.pan, dx, dy));
+                }
+            }
             TOUCH_UP => {
                 let Some((x, y, _)) = self.down.take() else { return };
                 let pan = self.pan.take();
@@ -1278,7 +1286,8 @@ impl Ui {
                     Screen::Ways => self.ways_tap(y),
                     Screen::Routes => self.routes_tap(y),
                     Screen::Preview => self.preview_tap(y),
-                    Screen::Drive => self.drive_tap(),
+                    Screen::Drive if pan.is_none() => self.drive_tap(x, y),
+                    Screen::Drive => {}
                     Screen::Confirm => {
                         self.screen = Screen::Map;
                         if (230..320).contains(&y) && x < C {

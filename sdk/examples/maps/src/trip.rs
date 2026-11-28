@@ -56,6 +56,8 @@ pub struct Trip {
     pub back: bool,
     pub turn_view: bool,
     pub zoom: usize,
+    /// the drive map dragged away from where we are: its middle (frame metres); None: it follows us
+    pub at: Option<(i32, i32)>,
     off_since: Option<u32>,
     reroute_at: Option<u32>,
     key: [u8; 5],
@@ -79,6 +81,7 @@ impl Trip {
             driving: false,
             back: false,
             turn_view: true,
+            at: None,
             zoom: 2,
             off_since: None,
             reroute_at: None,
@@ -490,6 +493,7 @@ impl Ui {
 
     fn start_drive(&mut self) {
         self.trip.driving = true;
+        self.trip.at = None;
         self.trip.shown = false;
         ram().nav = crate::state::Nav::new();
         self.start_guide(Guide::Path { back: self.trip.back });
@@ -625,8 +629,9 @@ impl Ui {
             return;
         }
         self.trip.shown = false;
+        let me = self.me.unwrap_or(self.centre);
         let v = View {
-            at: self.me.unwrap_or(self.centre),
+            at: self.trip.at.unwrap_or(me),
             screen: (C, view::ME_Y),
             k: view::ZOOMS[self.trip.zoom],
             heading: self.course.unwrap_or(0),
@@ -639,18 +644,36 @@ impl Ui {
         let (x, y) = v.px(self.trip.to);
         render::pin(&mut s, x, y);
         // you: in the colour of where the position comes from, as on the map
-        view::overlay_as(self.api, n, self.source(false));
+        // (dragged away: wherever we are on it, and the recenter button)
+        view::overlay_at(self.api, n, self.source(false), v.px(me), self.trip.at.is_some());
     }
 
-    pub fn drive_tap(&mut self) {
+    /// A tap: the turn view shows the map; on the map the turn pill goes back to the turns, the recenter button
+    /// follows us again (anywhere else the finger moves the map: `drive_drag`).
+    pub fn drive_tap(&mut self, x: i32, y: i32) {
         if ram().nav.arrived {
             self.guide = Guide::None;
             self.end_drive();
             return;
         }
-        self.trip.turn_view = !self.trip.turn_view;
+        let pill = view::on_turn_pill(x, y);
+        if !self.trip.turn_view && !pill && !(self.trip.at.is_some() && view::on_recenter(x, y)) {
+            return;
+        }
+        self.trip.turn_view = !self.trip.turn_view && pill;
+        self.trip.at = None;
         self.trip.shown = false;
         self.motor.play(haptic::TICK);
+    }
+
+    /// The finger moved (dx, dy) on the drive map since it went down: the map goes with it, heading-up. `from`: the
+    /// map's middle when the drag began, kept by the caller.
+    pub fn drive_drag(&mut self, from: Option<(i32, i32)>, dx: i32, dy: i32) -> (i32, i32) {
+        let from = from.unwrap_or(self.trip.at.unwrap_or(self.me.unwrap_or(self.centre)));
+        let d = view::drag_world(self.course.unwrap_or(0), view::ZOOMS[self.trip.zoom], dx, dy);
+        self.trip.at = Some((from.0 - d.0, from.1 - d.1));
+        self.dirty = true;
+        from
     }
 
     pub fn drive_crown(&mut self, d: i32) {

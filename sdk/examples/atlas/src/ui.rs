@@ -110,8 +110,13 @@ const ME: (i32, i32, i32) = (402, C, 36);
 const LIST: (i32, i32, i32, i32) = (C, 412, 120, 56);
 /// A tap this far from the centre (off the buttons) moves the map a third of the panel that way.
 const EDGE_R: i32 = 120;
-/// Home's zooms: px a metre × 256 (10 m … 0.8 m a pixel).
-const HOME_K: [i32; 6] = [26, 48, 80, 128, 208, 320];
+/// Home's zooms: px a metre × 256 (28 m … 0.8 m a pixel; the first, the far one: ~6.5 km each way).
+const HOME_K: [i32; 7] = [9, 26, 48, 80, 128, 208, 320];
+/// Farther out than this a far scene (`H … 2`: motorways, main roads and towns over ~15 km); kept up to FAR_OUT.
+const FAR_IN: i32 = 16;
+const FAR_OUT: i32 = 20;
+/// A scene this wide (half side, m) is a far one.
+const FAR_R: i32 = 6000;
 /// Farther out than this the map asks for a wide scene (`H … wide`: main roads, their names and the areas' names
 /// over a few km); a wide scene is kept up to WIDE_OUT, then a close one comes again.
 const WIDE_IN: i32 = 48;
@@ -368,8 +373,8 @@ struct Ui {
     next_id: u8,
     /// the scene asked for: round where we are, or round this point
     asked: Option<(i32, i32)>,
-    /// that scene asked wide (far out: main roads and names over a few km)
-    wide: bool,
+    /// that scene asked: 0 close, 1 wide (main roads and names over a few km), 2 far (the farthest zoom)
+    wide: u8,
     /// last heard of (asks again when it stalls), tries left
     pic_at: u32,
     pic_tries: u8,
@@ -377,6 +382,8 @@ struct Ui {
     busy: Option<&'static str>,
     nav_map: bool,
     nav_zoom: usize,
+    /// the navigation map dragged away from where we are: its middle (frame metres); None: it follows us
+    nav_at: Option<(i32, i32)>,
     /// Navigation's frame on the panel: the turn view's still parts (`view::turn_key`), or the map drawn whole once;
     /// the next frame then changes only what moved (a full clear each second flickers)
     nav_drawn: Option<[u8; 5]>,
@@ -451,14 +458,16 @@ impl Ui {
         );
         let m = [b'H', id, here, x[0], x[1], y[0], y[1], 1];
         // a close map as before (7 bytes); wide: one more
-        self.send(&m[..if self.wide { 8 } else { 7 }]);
+        let mut m = m;
+        m[7] = self.wide;
+        self.send(&m[..if self.wide > 0 { 8 } else { 7 }]);
     }
 
     /// A new scene: round where we are (None) or round a frame point.
     fn want_map(&mut self, round: Option<(i32, i32)>) {
         if round.is_none() {
             // round us: as wide as Home's zoom wants
-            self.wide = HOME_K[usize::from(self.zoom)] < WIDE_IN;
+            self.wide = level(HOME_K[usize::from(self.zoom)], 0);
         }
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.asked = round;
@@ -472,8 +481,8 @@ impl Ui {
     /// a close scene a wide one comes, zoomed back in a close one.
     fn want_more(&mut self, p: (i32, i32), k: i32) {
         let sc = scene();
-        let have = sc.r > WIDE_R;
-        let wide = k < WIDE_IN || (have && k < WIDE_OUT);
+        let have = if sc.r > FAR_R { 2 } else { u8::from(sc.r > WIDE_R) };
+        let wide = level(k, have);
         if !sc.active || (self.asked == Some(p) && self.wide == wide) {
             return;
         }
@@ -987,13 +996,12 @@ impl Ui {
         if lo.0 > hi.0 {
             return self.home_view();
         }
-        let (w, h) = ((hi.0 - lo.0).max(1), (hi.1 - lo.1).max(1));
-        // as far out as the places need (past the map that came, the pins still show)
-        let k = (330 * 256 / w)
-            .min((SHEET_Y - 90) * 256 / h)
-            .clamp(12, HOME_K[4]);
+        // at the zoom the crown set (only the crown zooms), round the place the sheet shows (the crown steps through
+        // them), else round them all
+        let k = HOME_K[usize::from(self.zoom)];
+        let at = m.results.get(self.cur).filter(|p| p.placed()).map_or(((lo.0 + hi.0) / 2, (lo.1 + hi.1) / 2), |p| p.at);
         View {
-            at: ((lo.0 + hi.0) / 2, (lo.1 + hi.1) / 2),
+            at,
             screen: (C, (SHEET_Y + 40) / 2),
             k,
             heading: 0,
@@ -1308,7 +1316,7 @@ impl Ui {
             return View {
                 at: scene().me,
                 screen: (C, 140),
-                k: HOME_K[2],
+                k: HOME_K[3],
                 heading: 0,
             };
         }
@@ -1316,7 +1324,7 @@ impl Ui {
         View {
             at: ((lo.0 + hi.0) / 2, (lo.1 + hi.1) / 2),
             screen: (C, 142),
-            k: (300 * 256 / w).min(190 * 256 / h).clamp(1, HOME_K[4]),
+            k: (300 * 256 / w).min(190 * 256 / h).clamp(1, HOME_K[5]),
             heading: 0,
         }
     }
@@ -1602,14 +1610,15 @@ impl Ui {
                 view::overlay(self.api, n);
                 return;
             }
+            let me = (i32::from(n.pos.0), i32::from(n.pos.1));
             let v = View {
-                at: (i32::from(n.pos.0), i32::from(n.pos.1)),
+                at: self.nav_at.unwrap_or(me),
                 screen: (C, view::ME_Y),
                 k: ZOOMS[self.nav_zoom],
                 heading: n.heading,
             };
             self.draw_map(&v, &n.pts[..n.n_pts]);
-            view::overlay(self.api, n);
+            view::overlay_at(self.api, n, crate::ACCENT, v.px(me), self.nav_at.is_some());
             self.map_up = sc.active && sc.done;
         } else {
             self.map_up = false;
@@ -1625,6 +1634,15 @@ impl Ui {
     }
 
     // --- input
+
+    /// The navigation map near its scene's edge: the next one round its middle (we, or where it was dragged).
+    #[inline(never)]
+    fn nav_more(&mut self) {
+        if self.nav_map {
+            let n = nav();
+            self.want_more(self.nav_at.unwrap_or((i32::from(n.pos.0), i32::from(n.pos.1))), ZOOMS[self.nav_zoom]);
+        }
+    }
 
     /// Navigation over: the phone stops, back to the route.
     fn end_nav(&mut self, to: Screen) {
@@ -1702,6 +1720,9 @@ impl Ui {
                     self.cur = c;
                     self.motor.play(haptic::TICK);
                     self.draw();
+                    // the map round that place, if it reaches past the one that came
+                    let v = self.results_view();
+                    self.want_more(v.at, v.k);
                 }
             }
             Screen::List => {
@@ -1837,9 +1858,18 @@ impl Ui {
                 self.press_key(k);
             }
             Screen::Nav if !self.confirm && nav().active && !nav().arrived => {
-                self.nav_map = !self.nav_map;
+                // the turn screen: a tap shows the map; on the map, the turn pill goes back to it, the recenter
+                // button follows us again, anywhere else the finger moves the map
+                if self.nav_map && !view::on_turn_pill(x, y) && !(self.nav_at.is_some() && view::on_recenter(x, y)) {
+                    self.hold = Some((x, y, self.api.now()));
+                    return;
+                }
+                // here on the map: the pill (back to the turns) or ◎ (the map stays)
+                self.nav_map = !(self.nav_map && view::on_turn_pill(x, y));
+                self.nav_at = None;
                 self.motor.play(haptic::TICK);
                 self.draw();
+                self.nav_more();
             }
             // the map: a tap, a long press or (Results) the sheet pulled up, known when the finger lifts
             Screen::Home | Screen::Results | Screen::Place if self.hit(x, y).is_none() => {
@@ -1863,17 +1893,26 @@ impl Ui {
     /// (the loader keeps only the latest point, so the frames keep up with the finger however long one takes).
     fn moved(&mut self, x: i32, y: i32) {
         let Some((x0, y0, _)) = self.hold else { return };
-        if self.screen != Screen::Home || !scene().active {
+        let (dx, dy) = (x - x0, y - y0);
+        // the navigation map too: heading-up, so the drag is turned into the frame
+        let on_nav = self.screen == Screen::Nav && self.nav_map;
+        if !on_nav && (self.screen != Screen::Home || !scene().active) {
             return;
         }
-        let (dx, dy) = (x - x0, y - y0);
+        let n = nav();
+        let (k, heading) = if on_nav { (ZOOMS[self.nav_zoom], n.heading) } else { (self.home_view().k, 0) };
         let from = match self.pan {
             Some(f) => f,
-            None if dx.abs() > DRAG_START || dy.abs() > DRAG_START => *self.pan.insert(self.home_view().at),
+            None if dx.abs() > DRAG_START || dy.abs() > DRAG_START => *self.pan.insert(if on_nav {
+                self.nav_at.unwrap_or((i32::from(n.pos.0), i32::from(n.pos.1)))
+            } else {
+                self.home_view().at
+            }),
             None => return,
         };
-        let k = self.home_view().k.max(1);
-        self.at = Some((from.0 - dx * 256 / k, from.1 + dy * 256 / k));
+        let d = view::drag_world(heading, k, dx, dy);
+        let at = Some((from.0 - d.0, from.1 - d.1));
+        if on_nav { self.nav_at = at } else { self.at = at }
         self.draw();
     }
 
@@ -1883,6 +1922,11 @@ impl Ui {
         let Some((x0, y0, t0)) = self.hold.take() else {
             return;
         };
+        if self.screen == Screen::Nav {
+            // the drag ends where the last move left it; the streets round there asked for
+            self.pan = None;
+            return self.nav_more();
+        }
         if let Some(from) = self.pan.take() {
             // the drag ends where the finger lifts (a lift the panel misplaced: where the last move left it)
             let v = self.home_view();
@@ -2189,7 +2233,7 @@ impl Ui {
             4 => {
                 let n = nav();
                 (n.active, n.arrived) = (false, false);
-                self.nav_map = false;
+                (self.nav_map, self.nav_at) = (false, None);
                 self.confirm = false;
                 self.send(b"S");
                 self.api.keep_screen_on(true);
@@ -2481,13 +2525,7 @@ impl Ui {
                         Effect::Pos => {
                             redraw = true;
                             // driving off the scene: the next one round where we are
-                            if self.nav_map {
-                                let n = nav();
-                                self.want_more(
-                                    (i32::from(n.pos.0), i32::from(n.pos.1)),
-                                    ZOOMS[self.nav_zoom],
-                                );
-                            }
+                            self.nav_more();
                         }
                         // the phone ended the route (Maps' phone side doesn't today): the screen says it waits
                         Effect::Ended => redraw = true,
@@ -2520,7 +2558,7 @@ fn main(api: &'static Api) -> i32 {
         dict: &mut crate::ram::ram().dict,
         key_on: None,
         rep: Repeat::new(),
-        zoom: 3,
+        zoom: 4,
         at: None,
         drawn_at: 0,
         sel: 0,
@@ -2529,12 +2567,13 @@ fn main(api: &'static Api) -> i32 {
         step: 0,
         next_id: 0,
         asked: None,
-        wide: false,
+        wide: 0,
         pic_at: api.now(),
         pic_tries: 0,
         busy: None,
         nav_map: false,
         nav_zoom: 2,
+        nav_at: None,
         nav_drawn: None,
         map_up: false,
         nav_due: false,
@@ -2630,5 +2669,15 @@ fn main(api: &'static Api) -> i32 {
             GPS => ui.gps_event(),
             _ => {}
         }
+    }
+}
+
+/// The scene a map at `k` wants (0 close, 1 wide, 2 far), with the one it has: a level is kept a little past where
+/// it starts, so a fit near the line doesn't ask again and again.
+fn level(k: i32, have: u8) -> u8 {
+    if k < FAR_IN || (have == 2 && k < FAR_OUT) {
+        2
+    } else {
+        u8::from(k < WIDE_IN || (have >= 1 && k < WIDE_OUT))
     }
 }

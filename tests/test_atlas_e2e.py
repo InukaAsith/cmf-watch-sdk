@@ -151,9 +151,25 @@ class AtlasTest(unittest.TestCase):
             tap(emu, START, pause=3)
             shot(emu, "7-nav")
             self.assertIn("start", log)
+            turns = emu.frame()[2]
             tap(emu, (233, 233), pause=2)
             shot(emu, "7b-nav-map")
+            self.assertNotEqual(emu.frame()[2], turns, "a tap shows the map")
             self.assertGreater(colours(emu, 100, 250), 3, log)  # the streets under the route
+            # the map while routing moves with the finger; ◎ brings it back to us; the turn pill: the turn view
+            nav_map = emu.frame()[2]
+            emu.send("t 1 200 200", "t 1 230 240", "t 1 260 290", pause=0.8)
+            shot(emu, "7c-nav-dragging")
+            self.assertNotEqual(emu.frame()[2], nav_map, "the routing map follows the finger")
+            emu.send("t 0 260 290", pause=1.5)
+            dragged = emu.frame()[2]
+            self.assertNotEqual(colours(emu, 100, 250), 1, "still the map, not the turn view")
+            tap(emu, (398, 250), pause=2)  # view.rs RECENTER
+            shot(emu, "7d-nav-recentred")
+            self.assertNotEqual(emu.frame()[2], dragged, "◎ recentred the map")
+            tap(emu, (233, 390), pause=2)  # the next turn's pill
+            shot(emu, "7e-nav-turns")
+            self.assertNotEqual(emu.frame()[2], nav_map, "back to the turn view")
 
             emu.send("c 1", "c 0", pause=1.5)  # the button: "Exit navigation?"
             shot(emu, "8-confirm")

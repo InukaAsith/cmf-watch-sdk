@@ -36,6 +36,33 @@ pub const NOW: Pattern = Pattern::new(&[
     (1000, 260),
     (0, 0),
 ]);
+/// The map view moved off where we are (a drag): this button (◎) brings it back; x, y, radius.
+pub const RECENTER: (i32, i32, i32) = (398, 250, 32);
+
+/// A tap on the recenter button.
+#[inline(never)]
+pub fn on_recenter(x: i32, y: i32) -> bool {
+    (x - RECENTER.0).pow(2) + (y - RECENTER.1).pow(2) <= (RECENTER.2 + 10).pow(2)
+}
+
+/// A tap on the next turn's pill at the bottom of the map view (back to the turn view).
+#[inline(never)]
+pub fn on_turn_pill(x: i32, y: i32) -> bool {
+    (C - 130..C + 130).contains(&x) && (340..440).contains(&y)
+}
+
+/// The frame metres a drag of (dx, dy) px moves the heading-up map view's middle by, at `k` px per metre × 256: the
+/// map goes with the finger, so its middle goes the other way (subtract this from it).
+#[inline(never)]
+pub fn drag_world(heading: u16, k: i32, dx: i32, dy: i32) -> (i32, i32) {
+    let a = (u32::from(heading) * 65536 / 360) as u16;
+    let (c, s) = (cos(a), sin(a));
+    let k = k.max(1);
+    // the panel's x right, y down → the view's x' right, y' ahead; then turned back by +heading (project's inverse)
+    let (xr, yr) = (dx * 256 / k, -dy * 256 / k);
+    ((xr * c + yr * s) >> 14, (yr * c - xr * s) >> 14)
+}
+
 /// Arrived: one long pulse.
 pub const THERE: Pattern = Pattern::new(&[(1000, 500), (0, 0)]);
 
@@ -347,34 +374,51 @@ fn route_lines(api: &'static Api, n: &Nav, k: i32, col: Rgb) {
 }
 
 /// The route heading-up round where we are, `k` px per metre × 256 (ZOOMS); time on top, the next turn below.
+/// `n.pos` is the view's middle here; `me` where we are (the map dragged away: elsewhere, and the recenter button).
 #[allow(dead_code)] // Navigation's map view (Maps draws its own)
-pub fn map(api: &'static Api, n: &Nav, k: i32) {
+pub fn map(api: &'static Api, n: &Nav, k: i32, me: (i16, i16)) {
     // the route: segments with an end near the panel
     route_lines(api, n, k, ROUTE);
-    overlay(api, n);
+    overlay_me(api, n, k, me);
+}
+
+/// The overlay over a view round `n.pos` with us at `me` (the recenter button when that is not the middle).
+#[allow(dead_code)] // Navigation's map view
+pub fn overlay_me(api: &'static Api, n: &Nav, k: i32, me: (i16, i16)) {
+    overlay_at(api, n, RED, n.project(me, C, ME_Y, k), me != n.pos);
 }
 
 /// The map view's marks over a map drawn by the caller (Maps draws the streets under them): where we are, the time
 /// line on top, the next turn below.
+#[allow(dead_code)] // Maps' (Navigation draws `overlay_me`)
 pub fn overlay(api: &'static Api, n: &Nav) {
     overlay_as(api, n, RED);
 }
 
 /// The overlay with "you" in colour `me` (Offline Maps: where the position comes from).
 pub fn overlay_as(api: &'static Api, n: &Nav, me: Rgb) {
+    overlay_at(api, n, me, (C, ME_Y), false);
+}
+
+/// The overlay with "you" at `at` on the panel (the map dragged away: wherever we are on it, if on it) and, `free`,
+/// the recenter button.
+pub fn overlay_at(api: &'static Api, n: &Nav, me: Rgb, at: (i32, i32), free: bool) {
     let mut s = api;
     // north on the rim, under the marks and pills
     north(&mut s, n.heading);
-    // we are here: a white arrow on a red disc, pointing up
-    ring(&mut s, C, ME_Y, 22, 26, WHITE, BLACK);
-    disc(&mut s, C, ME_Y, 22, me, BLACK);
-    triangle(
-        &mut s,
-        (C, ME_Y - 14),
-        (C - 11, ME_Y + 12),
-        (C + 11, ME_Y + 12),
-        W,
-    );
+    // we are here: a white arrow on a red disc, pointing up (the map is heading-up)
+    let (x, y) = at;
+    if (-30..496).contains(&x) && (-30..496).contains(&y) {
+        ring(&mut s, x, y, 22, 26, WHITE, BLACK);
+        disc(&mut s, x, y, 22, me, BLACK);
+        triangle(&mut s, (x, y - 14), (x - 11, y + 12), (x + 11, y + 12), W);
+    }
+    if free {
+        let (bx, by, r) = RECENTER;
+        disc(&mut s, bx, by, r, PILL, BLACK);
+        ring(&mut s, bx, by, 11, 14, WHITE, PILL);
+        disc(&mut s, bx, by, 5, WHITE, PILL);
+    }
     // time left, distance left, arrival: low enough on the round panel for all three
     rrect(&mut s, C - 140, 42, 280, 40, 20, PILL, BLACK);
     top_line(&mut s, n, 50, true);

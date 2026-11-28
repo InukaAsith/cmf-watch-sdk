@@ -8,7 +8,7 @@
 use crate::model::{Chat, Effect, Model, Msg, MAX_CHATS, MAX_MSGS, NEW_ROW, STATUS_ROW};
 use crate::rle::{self, Decoder};
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
-use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, BLACK, Rgb};
 use cmf_wp2_ui::dial::{self, Act, Dial, Key};
 use cmf_wp2_ui::repeat::Repeat;
@@ -515,6 +515,8 @@ struct Ui {
     /// where a touch on a scrolling screen went down, and when
     down: Option<(i32, i32)>,
     down_at: u32,
+    /// a drag up or down under way: how far it has scrolled (px)
+    dragged: Option<i32>,
     /// WhatsApp: the message held (its menu: reactions, Reply), and the one the typing replies to
     menu: Option<u8>,
     /// the menu's second page: Delete for me / for everyone
@@ -567,6 +569,8 @@ const EMPTY_MS: u32 = 1500;
 
 fn main(api: &'static Api) -> i32 {
     api.own_back(true);
+    // the lists and the chat scroll under the finger as it moves
+    api.touch_moves(true);
     // before the emoji take the icon's memory
     logo::load(app_icon_bytes());
     emoji::init(api);
@@ -590,6 +594,7 @@ fn main(api: &'static Api) -> i32 {
         motor: Motor::new(api),
         down: None,
         down_at: 0,
+        dragged: None,
         menu: None,
         del: false,
         doomed: None,
@@ -810,9 +815,25 @@ fn main(api: &'static Api) -> i32 {
             TOUCH_DOWN if ui.scrolls() => {
                 ui.down = Some((e.x as i32, e.y as i32));
                 ui.down_at = api.now();
+                ui.dragged = None;
+            }
+            // up or down (not across: a swipe replies), the screen goes with the finger; the emoji turn at the lift
+            TOUCH_MOVE if ui.scrolls() && ui.screen != Screen::Emoji => {
+                if let Some((x, y)) = ui.down {
+                    let (dx, dy) = (e.x as i32 - x, e.y as i32 - y);
+                    if ui.dragged.is_some() || (dy.abs() > DRAG && dy.abs() >= dx.abs()) {
+                        ui.drag(dy - ui.dragged.unwrap_or(0));
+                        ui.dragged = Some(dy);
+                    }
+                }
             }
             TOUCH_UP if ui.scrolls() => {
-                if let Some((x, y)) = ui.down.take() {
+                if let Some(done) = ui.dragged.take() {
+                    // the rest of the way to the lift; never a tap, a hold or a swipe
+                    if let Some((_, y)) = ui.down.take().filter(|_| (e.x, e.y) != (0, 0)) {
+                        ui.drag(e.y as i32 - y - done);
+                    }
+                } else if let Some((x, y)) = ui.down.take() {
                     let (dx, dy) = (e.x as i32 - x, e.y as i32 - y);
                     let held = api.now().wrapping_sub(ui.down_at) > 450 && dy.abs() <= DRAG && dx.abs() <= DRAG;
                     // either way across (right to left as WhatsApp on the phone, or left to right)
@@ -1682,7 +1703,7 @@ impl Ui {
             }
             DictOut::Done => {
                 // the words after what is typed, a space between
-                let t = self.dict.text().trim();
+                let t = self.dict.text().trim_matches(|c: char| c == ' ' || c == '\n');
                 let mut n = self.n_typed;
                 if n > 0 && self.typed[n - 1] != b' ' && !t.is_empty() && n < TYPED_MAX {
                     self.typed[n] = b' ';
@@ -1961,6 +1982,7 @@ impl Ui {
     }
 
     /// A drag of `dy` px (down > 0): the content follows the finger.
+    #[inline(never)]
     fn drag(&mut self, dy: i32) {
         match self.screen {
             Screen::List => {

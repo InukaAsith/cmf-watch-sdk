@@ -8,7 +8,7 @@ use crate::view::{self, ZOOMS};
 use crate::render::{self, View};
 use crate::scene::{Ev, Scene};
 use crate::start::{Screen, Start, Tap};
-use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{Rgb, BLACK};
 use cmf_wp2_ui::dial::Act;
 use cmf_wp2_ui::draw::{disc, line};
@@ -61,6 +61,10 @@ struct Ui {
     map_asked: Option<((i32, i32), u32)>,
     /// a street map is on the panel: while the next comes in, only the marks are drawn over it
     map_up: bool,
+    /// the map view dragged away from where we are: its middle (frame metres); None: it follows us
+    at: Option<(i16, i16)>,
+    /// a finger down on the map view: where, and the map's middle then
+    grab: Option<((i32, i32), (i16, i16))>,
 }
 
 /// The ✕ at the bottom: stops the route (tapped twice), or leaves the arrival.
@@ -79,9 +83,12 @@ const FRAME_MS: u32 = 80;
 
 fn main(api: &'static Api) -> i32 {
     cmf_wp2_ui::logo::load(app_icon_bytes());
-    let mut ui = Ui { api, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false };
+    let mut ui = Ui { api, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false, at: None, grab: None };
     // the button is ours: back from the keyboard or the list (else the loader stops the app a second later)
     api.own_back(true);
+    // the map view moves under the finger, a whole frame at a time (no flicker)
+    api.touch_moves(true);
+    let _ = api.whole_frames(true);
     api.keep_screen_on(true);
     ui.draw();
     let _ = api.send(b"R");
@@ -236,10 +243,33 @@ fn main(api: &'static Api) -> i32 {
                     ui.armed = false;
                     ui.draw_x();
                 }
-                ui.map = !ui.map;
-                ui.motor.play(haptic::TICK);
-                ui.draw();
+                // the turn view: a tap shows the map; on the map the turn pill goes back to it, the recenter button
+                // follows us again, anywhere else the finger moves the map
+                let (x, y) = (i32::from(e.x), i32::from(e.y));
+                let pill = view::on_turn_pill(x, y);
+                if ui.map && !pill && !(ui.at.is_some() && view::on_recenter(x, y)) {
+                    ui.grab = Some(((x, y), ui.mid()));
+                } else {
+                    ui.map = !(ui.map && pill);
+                    ui.at = None;
+                    // a whole new frame: the recenter button and "you" where the drag left it go
+                    ui.drawn = Drawn::Other;
+                    ui.motor.play(haptic::TICK);
+                    ui.draw();
+                }
             }
+            TOUCH_MOVE if ui.map => {
+                if let Some(((x0, y0), (mx, my))) = ui.grab {
+                    let (dx, dy) = (i32::from(e.x) - x0, i32::from(e.y) - y0);
+                    if ui.at.is_some() || dx.abs() > 12 || dy.abs() > 12 {
+                        let d = view::drag_world(nav().heading, ZOOMS[ui.zoom], dx, dy);
+                        let c = |v: i32| v.clamp(-32000, 32000) as i16;
+                        ui.at = Some((c(i32::from(mx) - d.0), c(i32::from(my) - d.1)));
+                        ui.draw();
+                    }
+                }
+            }
+            TOUCH_UP => ui.grab = None,
             CROWN if ui.map => {
                 let z = (ui.zoom as i32 + e.delta.signum() as i32).clamp(0, ZOOMS.len() as i32 - 1) as usize;
                 if z != ui.zoom {
@@ -324,7 +354,7 @@ impl Ui {
         let now = if !n.active || n.arrived {
             Drawn::Other
         } else if self.map {
-            Drawn::Map(n.pos, n.heading, self.zoom)
+            Drawn::Map(self.mid(), n.heading, self.zoom)
         } else {
             Drawn::Turn(view::turn_key(n))
         };
@@ -336,9 +366,10 @@ impl Ui {
             if sc.active && sc.done || self.map_up {
                 // Maps' streets under the route and the marks; while the next map comes in, the old one stays and
                 // only the marks are drawn again
+                let (me, mid) = (n.pos, self.mid());
                 if sc.active && sc.done {
                     let v = View {
-                        at: (i32::from(n.pos.0), i32::from(n.pos.1)),
+                        at: (i32::from(mid.0), i32::from(mid.1)),
                         screen: (C, view::ME_Y),
                         k: ZOOMS[self.zoom],
                         heading: n.heading,
@@ -346,7 +377,9 @@ impl Ui {
                     render::draw(self.api, sc, &v, &n.pts[..n.n_pts], &KEEP);
                     self.map_up = true;
                 }
-                view::overlay(self.api, n);
+                n.pos = mid;
+                view::overlay_me(self.api, n, ZOOMS[self.zoom], me);
+                n.pos = me;
                 self.drawn = Drawn::Other;
                 self.draw_x();
                 return self.shown();
@@ -358,13 +391,14 @@ impl Ui {
                 self.draw_x();
                 return self.shown();
             }
-            (Drawn::Map(pos, heading, zoom), Drawn::Map(..)) => {
+            // (following us: we stay put on the panel, so only the line moves)
+            (Drawn::Map(pos, heading, zoom), Drawn::Map(..)) if self.at.is_none() => {
                 // the old line wiped in black, then the new one: no frame of a cleared screen
                 let (p, h) = (n.pos, n.heading);
                 (n.pos, n.heading) = (pos, heading);
                 view::map_erase(self.api, n, ZOOMS[zoom]);
                 (n.pos, n.heading) = (p, h);
-                view::map(self.api, n, ZOOMS[self.zoom]);
+                view::map(self.api, n, ZOOMS[self.zoom], p);
                 self.drawn = now;
                 self.draw_x();
                 return self.shown();
@@ -378,7 +412,10 @@ impl Ui {
         } else if n.arrived {
             view::arrived(self.api, n);
         } else if self.map {
-            view::map(self.api, n, ZOOMS[self.zoom]);
+            let me = n.pos;
+            n.pos = self.mid();
+            view::map(self.api, n, ZOOMS[self.zoom], me);
+            n.pos = me;
         } else {
             view::turn(self.api, n);
         }
@@ -391,8 +428,8 @@ impl Ui {
     /// The map view near its street map's edge (or none yet): the next one round where we are, asked of the phone
     /// (`M id x y`), again if it hasn't come in a while.
     fn want_map(&mut self) {
-        let n = nav();
-        let p = (i32::from(n.pos.0), i32::from(n.pos.1));
+        let m = self.mid();
+        let p = (i32::from(m.0), i32::from(m.1));
         let now = self.api.now();
         if let Some((_, at)) = self.map_asked {
             if now.wrapping_sub(at) < MAP_AGAIN_MS {
@@ -411,6 +448,11 @@ impl Ui {
         let (x, y) = ((p.0.clamp(-32000, 32000) as i16).to_le_bytes(), (p.1.clamp(-32000, 32000) as i16).to_le_bytes());
         let _ = self.api.send(&[b'M', self.map_id, x[0], x[1], y[0], y[1]]);
         self.map_asked = Some((p, now));
+    }
+
+    /// The map view's middle: where we are, or where it was dragged.
+    fn mid(&self) -> (i16, i16) {
+        self.at.unwrap_or(nav().pos)
     }
 
     fn on_x(&self, x: i32, y: i32) -> bool {
@@ -442,6 +484,7 @@ impl Ui {
         self.forget_map();
         self.armed = false;
         self.map = false;
+        self.at = None;
         self.motor.off();
         while self.start.back() {}
         self.drawn = Drawn::Other;
