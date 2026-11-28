@@ -2,14 +2,14 @@
 # Bump a version when its app changes: CMFX offers an update when the bundled one is newer than the watch's.
 assistant	26	Gemini
 atlas	19	Maps
-browser	25	Browser
+browser	26	Browser
 chats	32	WhatsApp
 mail	18	Mail
-maps	11	Offline Maps
-nav	15	Navigation
+maps	12	Offline Maps
+nav	16	Navigation
 notes	19	Notes
-photos	14	Photos
-spotify	16	Spotify Control
+photos	15	Photos
+spotify	17	Spotify Control
 spplayer	8	Spotify
-ytmusic	12	YouTube Music
+ytmusic	13	YouTube Music
 recorder	5	Recorder

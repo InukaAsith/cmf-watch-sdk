@@ -993,6 +993,8 @@ fn main(api: &'static Api) -> i32 {
     ui.send(b"R");
     let mut ask = cmf_wp2_ui::ask::Ask::new(api.now(), 10);
     loop {
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(matches!(ui.screen, Screen::Search | Screen::Dial | Screen::Voice));
         let e = api.event(ui.dict.wait_ms(ask.wait(api.now()).map_or(ui.wait(), |a| a.min(ui.wait()))));
         let mut dirty = false;
         if ui.dict.active() {

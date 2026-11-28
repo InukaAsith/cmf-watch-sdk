@@ -58,7 +58,7 @@ pub struct Trip {
     pub zoom: usize,
     off_since: Option<u32>,
     reroute_at: Option<u32>,
-    key: [u8; 6],
+    key: [u8; 5],
     shown: bool,
 }
 
@@ -82,7 +82,7 @@ impl Trip {
             zoom: 2,
             off_since: None,
             reroute_at: None,
-            key: [0; 6],
+            key: [0; 5],
             shown: false,
         }
     }
@@ -556,7 +556,8 @@ impl Ui {
                 n.apply(b"W");
                 self.motor.play(view::THERE);
             }
-        } else if self.trip.reroute_at.is_none() {
+        } else {
+            // (a new route asked: the old one guides till it comes, nothing on the panel says so)
             if let Effect::Turn { buzz } = n.apply(&m[..12 + name.len()]) {
                 view::buzz(&mut self.motor, buzz);
             }
@@ -570,7 +571,6 @@ impl Ui {
             if now.wrapping_sub(since) >= REROUTE_MS && self.trip.reroute_at.is_none() && !self.watch_only && !self.trip.back {
                 if self.ask_route(self.trip.mode, self.trip.to) {
                     self.trip.reroute_at = Some(now);
-                    r.nav.apply(b"r");
                 }
             }
         } else {
@@ -596,8 +596,6 @@ impl Ui {
         }
         if self.trip.reroute_at.is_some_and(|t| now.wrapping_sub(t) >= ANSWER_MS) {
             self.trip.reroute_at = None;
-            ram().nav.rerouting = false;
-            self.dirty = true;
         }
         if self.trip.driving && self.guide != (Guide::Path { back: self.trip.back }) {
             self.end_drive();

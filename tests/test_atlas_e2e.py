@@ -11,7 +11,7 @@ in runs/atlas/.
 """
 import asyncio, threading, unittest
 
-from tests.e2e.harness import E2E, installed, open_app
+from tests.e2e.harness import E2E, installed, open_app, swipe
 from tests.test_demo_e2e import save_png
 from tests.test_throughput_e2e import bind
 from wp2apps import paths
@@ -84,13 +84,34 @@ class AtlasTest(unittest.TestCase):
             # a swipe moves the map with the finger (no tap, no long press: the home map stays, nothing opens)
             swiped_from = emu.frame()[2]
             emu.send("t 1 300 300", "t 1 260 280", "t 1 220 260", pause=0.7)
+            # moving (TOUCH_MOVE): the map is already where the finger took it, before the lift
+            shot(emu, "1c-dragging")
+            dragging = emu.frame()[2]
+            self.assertNotEqual(dragging, swiped_from, "the map follows the finger while it is down")
             emu.send("t 0 180 240", pause=2)
             shot(emu, "1c-swiped")
             self.assertNotEqual(emu.frame()[2], swiped_from, "the swipe moved the map")
+            # the right swipe is no back here: still the map (dragged right), not the loader's menu
+            emu.send(*(f"t 1 {60 + 45 * i} 233" for i in range(9)), "t 0 420 233", pause=2)
+            shot(emu, "1d-right-swipe")
+            self.assertNotIn("exit", " ".join(log).lower())
+            right = emu.frame()[2]
+            tap(emu, ME, pause=2)
+            self.assertNotEqual(emu.frame()[2], right, "still in Maps: the ◎ button answers")
             self.assertFalse(any("place" in l or "ways to" in l for l in log), log)
             tap(emu, ME, pause=2)
 
             tap(emu, SEARCH)
+            tap(emu, FIND_SEARCH)
+            # on the keyboard the right swipe is back: to Find, and its Search opens the keyboard again
+            keys = emu.frame()[2]
+            # (the emulated stock misses about a third of these swipes: no BUTTON at all, with the filter off too)
+            for _ in range(4):
+                swipe(emu, 60, 150, 420, 150, steps=8, pause=2)
+                if emu.frame()[2] != keys:
+                    break
+            shot(emu, "1e-keys-swiped")
+            self.assertNotEqual(emu.frame()[2], keys, "the swipe closed the keyboard")
             tap(emu, FIND_SEARCH)
             for ch in "park":
                 tap(emu, KEYS[ch], pause=0.3)

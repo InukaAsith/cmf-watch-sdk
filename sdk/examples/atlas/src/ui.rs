@@ -26,7 +26,7 @@ use crate::render::{self, View};
 use crate::scene::{Ev, Scene};
 use crate::state::{Effect, Nav, instruction};
 use crate::view::{self, ZOOMS};
-use cmf_wp2_app::{Api, BUTTON, CROWN, GPS, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, BUTTON, CROWN, GPS, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::ask::Ask;
 use cmf_wp2_ui::repeat::Repeat;
 use cmf_wp2_ui::color::{BLACK, Rgb, rgb565};
@@ -146,6 +146,8 @@ const FOCUS_SCENE: (i32, i32) = (i32::MIN, i32::MAX);
 const HOLD_MS: u32 = 600;
 /// A lift this far (px) from where the finger went down: a swipe, not a tap.
 const SWIPE: i32 = 30;
+/// A finger moved this far (px) on the home map drags it.
+const DRAG_START: i32 = 12;
 /// The ◎ button held this long: the watch's own GPS on or off; each fix goes to the phone as `Y`, which uses it
 /// instead of its own. ◎'s colour (as Offline Maps'): blue the iPhone's GPS, orange the iPhone's and the watch's
 /// (orange and blue in turn: the iPhone's while the watch looks for satellites), red the watch's only (blinking: it looks, no
@@ -377,7 +379,7 @@ struct Ui {
     nav_zoom: usize,
     /// Navigation's frame on the panel: the turn view's still parts (`view::turn_key`), or the map drawn whole once;
     /// the next frame then changes only what moved (a full clear each second flickers)
-    nav_drawn: Option<[u8; 6]>,
+    nav_drawn: Option<[u8; 5]>,
     map_up: bool,
     /// a message's redraw waiting for FRAME_MS after the last frame
     nav_due: bool,
@@ -389,6 +391,8 @@ struct Ui {
     area: bool,
     /// a touch on the map not lifted yet: where, since when (held: a pin)
     hold: Option<(i32, i32, u32)>,
+    /// the home map dragged under the finger: its centre when the drag began
+    pan: Option<(i32, i32)>,
     /// a pin dropped by a long press (frame metres)
     dropped: Option<(i32, i32)>,
     /// the open place on the map (frame metres); None: the scene's centre (a map asked round it)
@@ -1628,7 +1632,7 @@ impl Ui {
         self.motor.off();
         self.api.keep_screen_on(false);
         let n = nav();
-        (n.active, n.arrived, n.rerouting) = (false, false, false);
+        (n.active, n.arrived) = (false, false);
         self.confirm = false;
         self.step = 0;
         self.go(to);
@@ -1855,12 +1859,40 @@ impl Ui {
     }
 
     /// The finger lifted off the map before a long press.
+    /// The finger moving on the home map: past a few pixels it is a drag, and the map goes with it, a frame per move
+    /// (the loader keeps only the latest point, so the frames keep up with the finger however long one takes).
+    fn moved(&mut self, x: i32, y: i32) {
+        let Some((x0, y0, _)) = self.hold else { return };
+        if self.screen != Screen::Home || !scene().active {
+            return;
+        }
+        let (dx, dy) = (x - x0, y - y0);
+        let from = match self.pan {
+            Some(f) => f,
+            None if dx.abs() > DRAG_START || dy.abs() > DRAG_START => *self.pan.insert(self.home_view().at),
+            None => return,
+        };
+        let k = self.home_view().k.max(1);
+        self.at = Some((from.0 - dx * 256 / k, from.1 + dy * 256 / k));
+        self.draw();
+    }
+
     fn up(&mut self, x: i32, y: i32) {
         self.rep.stop();
         self.me_down = None;
         let Some((x0, y0, t0)) = self.hold.take() else {
             return;
         };
+        if let Some(from) = self.pan.take() {
+            // the drag ends where the finger lifts (a lift the panel misplaced: where the last move left it)
+            let v = self.home_view();
+            let k = v.k.max(1);
+            let at = if (x, y) == (0, 0) || y < 30 { v.at } else { (from.0 - (x - x0) * 256 / k, from.1 + (y - y0) * 256 / k) };
+            self.at = Some(at);
+            self.draw();
+            self.want_more(at, v.k);
+            return;
+        }
         // TOUCH_UP's place is not always right (docs/app-guide.md: a top-row y seen in the emulator): a lift at the
         // very top or at 0, 0 is taken as where the finger went down (a tap); a pull or a swipe ends elsewhere
         let (x, y) = if (x, y) == (0, 0) || y < 30 { (x0, y0) } else { (x, y) };
@@ -2156,7 +2188,7 @@ impl Ui {
             }
             4 => {
                 let n = nav();
-                (n.active, n.arrived, n.rerouting) = (false, false, false);
+                (n.active, n.arrived) = (false, false);
                 self.nav_map = false;
                 self.confirm = false;
                 self.send(b"S");
@@ -2446,7 +2478,7 @@ impl Ui {
                             self.api.keep_screen_on(false);
                             redraw = true;
                         }
-                        Effect::Pos | Effect::Reroute => {
+                        Effect::Pos => {
                             redraw = true;
                             // driving off the scene: the next one round where we are
                             if self.nav_map {
@@ -2510,6 +2542,7 @@ fn main(api: &'static Api) -> i32 {
         pressed: None,
         area: false,
         hold: None,
+        pan: None,
         dropped: None,
         place_at: None,
         place_back: Screen::Home,
@@ -2527,12 +2560,16 @@ fn main(api: &'static Api) -> i32 {
         used_at: None,
     };
     api.own_back(true);
+    // the map follows the finger as it moves (an older loader: on the lift)
+    api.touch_moves(true);
     ui.draw();
     ui.send(b"R");
     // the map is asked for with the hello too: a phone that is awake answers both
     ui.want_map(None);
     let mut ask = Ask::new(api.now(), 10);
     loop {
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(matches!(ui.screen, Screen::Search | Screen::Voice));
         let e = api.event(ui.dict.wait_ms(ui.wait(&ask)));
         ui.motor.update();
         if ui.rep.due(api.now()) {
@@ -2585,6 +2622,7 @@ fn main(api: &'static Api) -> i32 {
             }
             TOUCH_DOWN => ui.down(i32::from(e.x), i32::from(e.y)),
             TOUCH_UP => ui.up(i32::from(e.x), i32::from(e.y)),
+            TOUCH_MOVE => ui.moved(i32::from(e.x), i32::from(e.y)),
             CROWN => ui.crown(i32::from(e.delta).signum()),
             MESSAGE => ui.messages(&mut ask),
             GPS => ui.gps_event(),

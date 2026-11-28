@@ -7,7 +7,8 @@
 //! - `G n:u16` a new route of n points, then `g off:u16 (x:i16 y:i16)…` points in metres east/north of the route's
 //!   origin.
 //! - `X x:i16 y:i16 heading:u16` where we are (metres) and the heading in degrees (0 north, clockwise).
-//! - `W` arrived, `r` rerouting.
+//! - `W` arrived. `r` (rerouting, from an older phone) is ignored: the phone reroutes in the background and the
+//!   turn shown stays till the new route's first `V`.
 //!
 //! The watch draws the route itself, so the map turns and zooms without new pictures.
 
@@ -64,7 +65,6 @@ pub enum Effect {
     },
     Pos,
     Arrived,
-    Reroute,
     /// The route was stopped (on the phone, or the ✕ here): back to the start screen.
     Ended,
 }
@@ -85,7 +85,6 @@ pub struct Nav {
     pub heading: u16,
     pub active: bool,
     pub arrived: bool,
-    pub rerouting: bool,
     /// the highest buzz already given for `step`
     buzzed: u8,
     /// nothing from the phone for QUIET_MS while navigating: the screen says so and `N` goes out every RETRY_MS
@@ -112,7 +111,6 @@ impl Nav {
             heading: 0,
             active: false,
             arrived: false,
-            rerouting: false,
             buzzed: 0,
             lost: false,
             heard: 0,
@@ -164,7 +162,6 @@ impl Nav {
     pub fn end(&mut self) {
         self.active = false;
         self.arrived = false;
-        self.rerouting = false;
         self.n_pts = 0;
         self.buzzed = 0;
     }
@@ -192,7 +189,6 @@ impl Nav {
                 self.n_street = t.len();
                 self.active = true;
                 self.arrived = false;
-                self.rerouting = false;
                 let want = if self.dist <= NOW_M {
                     2
                 } else if self.dist <= SOON_M {
@@ -229,10 +225,6 @@ impl Nav {
             b'W' => {
                 self.arrived = true;
                 Effect::Arrived
-            }
-            b'r' => {
-                self.rerouting = true;
-                Effect::Reroute
             }
             b'Z' => {
                 self.end();

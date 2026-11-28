@@ -217,6 +217,8 @@ fn main(api: &'static Api) -> i32 {
         }
         let pace = ui.due.then(|| FRAME_MS.saturating_sub(api.now().wrapping_sub(ui.shown_at)));
         let w = [ui.motor.wait(), hold, pace].into_iter().flatten().min().unwrap_or(u32::MAX);
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(ui.screen == Screen::Keys);
         let e = api.event(ui.keys.dict.wait_ms(w));
         ui.motor.update();
         if ui.keys.dict.active() {

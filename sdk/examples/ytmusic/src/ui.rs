@@ -1364,6 +1364,8 @@ fn main(api: &'static Api) -> i32 {
             dirty |= ui.voice_out(o);
         }
         // something to draw already (a message, voice typing): no waiting before it
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(matches!(ui.screen, Screen::Search | Screen::Dial | Screen::Voice));
         if let Some(e) = api.event(if dirty { 0 } else { ui.dict.wait_ms(ui.wait()) }) {
             match e.kind {
                 BUTTON => {

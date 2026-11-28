@@ -847,6 +847,9 @@ fn main(api: &'static Api) -> i32 {
     };
     // the button is ours: back from a picture; from the gallery it leaves the app
     api.own_back(true);
+    // back is the crown press: the right swipe moves what is under the finger
+    // no keyboard here: the right swipe is never back (only the crown press)
+    api.swipe_back(false);
     ui.wipe();
     ui.draw_gallery();
     let _ = api.send(READY);

@@ -69,7 +69,7 @@ const STOP_X: (i32, i32, i32) = (C, 444, 17);
 #[derive(Clone, Copy, PartialEq)]
 enum Drawn {
     Other,
-    Turn([u8; 6]),
+    Turn([u8; 5]),
     /// the route drawn at this place and heading, this zoom
     Map((i16, i16), u16, usize),
 }
@@ -93,6 +93,8 @@ fn main(api: &'static Api) -> i32 {
         let hold = if typing { ui.start.dial.hold_wait(api.now()) } else { ui.start.rep.wait(api.now()) };
         let quiet = nav().quiet_wait(api.now());
         let w = [ui.motor.wait(), ask.wait(api.now()), pace, hold, quiet].into_iter().flatten().min().unwrap_or(u32::MAX);
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(!nav().active && matches!(ui.start.screen, Screen::Keys | Screen::Dial | Screen::Voice));
         let e = api.event(ui.start.dict.wait_ms(w));
         ui.motor.update();
         if ui.start.dict.active() {
@@ -291,7 +293,7 @@ fn main(api: &'static Api) -> i32 {
                             redraw = true;
                         }
                         // while no route is on, route points need no frame each (no flashing start screen)
-                        Effect::Pos | Effect::Reroute => redraw |= nav().active,
+                        Effect::Pos => redraw |= nav().active,
                         Effect::Ended => {
                             ui.ended();
                             continue;

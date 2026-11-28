@@ -671,6 +671,8 @@ fn main(api: &'static Api) -> i32 {
         let sync = (ui.sync_bar() && ui.screen == Screen::List).then_some(SYNC_MS);
         let wait = [ui.motor.wait(), flash, hold, again, asked, spin, paced, relist, sync, empty, ui.voice.wait().filter(|_| crate::VOICE)].into_iter().flatten().min().unwrap_or(u32::MAX);
         let wait = ui.dict.wait_ms(wait);
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(matches!(ui.screen, Screen::Quick | Screen::Qwerty | Screen::Dial | Screen::Emoji | Screen::Voice));
         let mut e = match ahead.take() {
             Some(e) => Some(e),
             None => api.event(wait),

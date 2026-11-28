@@ -232,13 +232,6 @@ fn big_distance(s: &mut &'static Api, n: &Nav, cx: i32, y: i32, pitch: i32) {
 /// The full turn view: time and arrival, the arrow, what to do, how far.
 pub fn turn(api: &'static Api, n: &Nav) {
     let mut s = api;
-    if n.rerouting {
-        font::centre(&mut s, C, 200, "Rerouting\u{2026}", RED.rgb565());
-        if n.lost {
-            lost_notice(&mut s, false);
-        }
-        return;
-    }
     top_line(&mut s, n, 40, false);
     if n.lost {
         lost_notice(&mut s, false);
@@ -273,20 +266,14 @@ fn left_line(s: &mut &'static Api, n: &Nav) {
 
 /// What the turn view's still parts show (the arrow, the words): while it stays the same, `turn_live` redraws only
 /// the numbers, not the whole screen (a full clear each second flickers: the panel may take the black half-way).
-pub fn turn_key(n: &Nav) -> [u8; 6] {
-    [n.step, n.kind, n.dir, n.rerouting as u8, n.street().len() as u8, n.street().bytes().fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(b))]
+pub fn turn_key(n: &Nav) -> [u8; 5] {
+    [n.step, n.kind, n.dir, n.street().len() as u8, n.street().bytes().fold(0u8, |a, b| a.wrapping_mul(31).wrapping_add(b))]
 }
 
 /// The turn view's numbers again (time and arrival, the distance to the turn, the distance left), each band cleared
 /// just before it is drawn, over a turn view drawn with the same `turn_key`.
 pub fn turn_live(api: &'static Api, n: &Nav) {
     let mut s = api;
-    if n.rerouting {
-        if n.lost {
-            lost_notice(&mut s, false);
-        }
-        return;
-    }
     Surface::rect(&mut s, C - 160, 36, 320, font::HEIGHT + 8, 0);
     top_line(&mut s, n, 40, false);
     if n.lost {

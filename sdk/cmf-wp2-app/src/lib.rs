@@ -1,6 +1,6 @@
 #![no_std]
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 pub mod adpcm;
 pub mod mic;
@@ -34,6 +34,14 @@ pub const MEDIA: u8 = 10;
 /// GPS, about once a second after [`Api::gps`]`(true)`: `x` = fix quality (0 = no fix yet, 1 = GPS fix, 2 =
 /// differential), `y` = satellites in use. Read the position with [`Api::gps_fix`] (loader of 2026-11-19).
 pub const GPS: u8 = 11;
+/// The finger at `x`, `y` while it is down, after [`Api::touch_moves`] (loader of 2026-11-28): between TOUCH_DOWN and
+/// TOUCH_UP, only when it moved, never more than one waiting (its point is the latest when read).
+pub const TOUCH_MOVE: u8 = 12;
+/// `BUTTON`'s `x`: 0 the crown press, 1 the back swipe (loader 3 on; before, both 0).
+pub const FROM_SWIPE: i16 = 1;
+
+/// [`Api::swipe_back`]: the back swipe's BUTTON reaches the app.
+static SWIPE_BACK: AtomicBool = AtomicBool::new(true);
 
 /// [`Api::media_key`] commands, as the stock music controls send them.
 pub const MEDIA_PLAY: u8 = 1;
@@ -61,6 +69,11 @@ pub const GPS_FIX_LEN: usize = 20;
 pub static STATUS_ON: &[u8] = &[0x1C, 1, 0, 0, 1];
 #[doc(hidden)]
 pub static STATUS_OFF: &[u8] = &[0x1C, 1, 0, 0, 0];
+/// MOVES records (docs/abi-1.4.md, "Touch moves").
+#[doc(hidden)]
+pub static MOVES_ON: &[u8] = &[0x1D, 1, 0, 0, 1];
+#[doc(hidden)]
+pub static MOVES_OFF: &[u8] = &[0x1D, 1, 0, 0, 0];
 
 /// The latest GPS fix as the watch parsed it (docs/abi-1.4.md, "GPS"). Personal data: show it, record it on the
 /// watch if the user asked for that, but never log it or send it unasked.
@@ -237,8 +250,27 @@ impl Api {
     }
 
     pub fn event(&self, timeout_ms: u32) -> Option<Event> {
-        let mut event = Event::default();
-        (self.next_event)(&mut event, timeout_ms).then_some(event)
+        let start = self.now();
+        loop {
+            let mut event = Event::default();
+            let left = match timeout_ms {
+                u32::MAX => u32::MAX,
+                t => t.saturating_sub(self.now().wrapping_sub(start)),
+            };
+            let got = (self.next_event)(&mut event, left).then_some(event)?;
+            // the back swipe, off (swipe_back(false)): as if it never came
+            if got.kind == BUTTON && got.x == FROM_SWIPE && !SWIPE_BACK.load(Ordering::Relaxed) {
+                continue;
+            }
+            return Some(got);
+        }
+    }
+
+    /// `false`: the right swipe is no "back" in this app (a map pans, a list scrolls under the finger); only the crown
+    /// press is. For an app that [owns back](Api::own_back) (the loader reads every BUTTON as handled); the swipe
+    /// still escapes a hung app. Every app starts with it on.
+    pub fn swipe_back(&self, on: bool) {
+        SWIPE_BACK.store(on, Ordering::Relaxed);
     }
 
     /// `duty_permille` 0..=1000 (0 = off), `freq_hz` 1..=20000. Returns 0, or:
@@ -300,6 +332,16 @@ impl Api {
     /// Keeps the display on while this app runs in the foreground; the loader drops it on pause and exit.
     pub fn keep_screen_on(&self, on: bool) {
         (self.screen_on)(on);
+    }
+
+    /// [`TOUCH_MOVE`] events while a finger is down (`true`), for a drag that follows the finger (a map); every app
+    /// starts without them. `0`, or `-22` on a loader before 2026-11-28 (no moves: TOUCH_DOWN and TOUCH_UP only).
+    pub fn touch_moves(&self, on: bool) -> i32 {
+        if self.abi_minor < 2 {
+            return -22;
+        }
+        let r = if on { MOVES_ON } else { MOVES_OFF };
+        (self.lv_submit)(r.as_ptr(), r.len())
     }
 
     /// Shows (`true`, as every app starts) or hides the loader's status bar (the time and GPS bars at the top of

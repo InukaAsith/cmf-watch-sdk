@@ -628,6 +628,15 @@ pub fn status_bar(buf: &[u8]) -> Option<bool> {
     }
 }
 
+/// MOVES record (op 0x1D, handle 0, payload `[on]`), alone in a batch: TOUCH_MOVE events while a finger is down (1)
+/// or not (0, as every app starts). On an older loader op 0x1D is `Malformed` (-22).
+pub fn touch_moves(buf: &[u8]) -> Option<bool> {
+    match *buf {
+        [0x1D, 1, 0, 0, on @ (0 | 1)] => Some(on == 1),
+        _ => None,
+    }
+}
+
 /// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
 /// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `ptr: u32, cap: u32`
 /// LE (a buffer in the app block) → bytes read; 2 write (replaces), 3 append, rest = the data → bytes written;
@@ -953,6 +962,10 @@ mod tests {
         assert_eq!(status_bar(&[0x1C, 1, 0, 0, 1]), Some(true));
         assert_eq!(status_bar(&[0x1C, 1, 0, 0, 2]), None);
         assert_eq!(status_bar(&[0x1C, 2, 0, 0, 1, 0]), None);
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 1]), Some(true));
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 0]), Some(false));
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 3]), None);
+        assert_eq!(touch_moves(&[0x1C, 1, 0, 0, 1]), None);
         let mut longer = good.to_vec();
         longer.extend_from_slice(&[0x13, 2, 0, 0, 1, 1]);
         assert_eq!(blit(&longer), None, "alone in its batch");

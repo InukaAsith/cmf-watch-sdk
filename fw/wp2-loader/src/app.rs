@@ -2,7 +2,7 @@ use crate::{gps, hr, lv, media, motor, svc, ui};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use wp2_core::gfx;
-use wp2_core::events::{popup_covers, Api, Event, Queue, BUTTON, PAUSE, RESUME};
+use wp2_core::events::{popup_covers, Api, Event, Queue, BUTTON, PAUSE, RESUME, TOUCH_MOVE};
 use wp2_core::heap::{self, RES};
 use wp2_core::layout::stub_ram;
 use wp2_core::load;
@@ -34,6 +34,10 @@ pub static OWN_BACK: AtomicBool = AtomicBool::new(false);
 pub static CONSUMED: AtomicBool = AtomicBool::new(false);
 // millis() of the app's last next_event call: a busy app with own_back is not hung (events::escape_due)
 pub static POLLED_AT: AtomicU32 = AtomicU32::new(0);
+/// The app asked for TOUCH_MOVE (MOVES record); one is queued; the finger's latest point (x << 16 | y as u16)
+pub static MOVES: AtomicBool = AtomicBool::new(false);
+pub static MOVE_QUEUED: AtomicBool = AtomicBool::new(false);
+pub static MOVE_AT: AtomicU32 = AtomicU32::new(0);
 
 static API: Api = Api {
     abi: 1,
@@ -84,6 +88,7 @@ pub fn launch(slot: u8) -> Result<(), i32> {
     motor::reset();
     QUEUE.clear();
     crate::status::SHOWN.store(true, Ordering::Relaxed);
+    (MOVES.store(false, Ordering::Relaxed), MOVE_QUEUED.store(false, Ordering::Relaxed));
     // the slot's named files are this app's (another app's that were there go)
     crate::owner::adopt(slot, &h.name);
     svc::start(slot, h.abi_minor);
@@ -227,9 +232,15 @@ extern "C" fn next_event(ev: *mut Event, timeout_ms: u32) -> bool {
             }
             return true;
         }
-        if let Some(e) = QUEUE.pop() {
+        if let Some(mut e) = QUEUE.pop() {
             if e.kind == BUTTON {
                 CONSUMED.store(true, Ordering::Release);
+            }
+            if e.kind == TOUCH_MOVE {
+                // the latest point, and the next move may queue again
+                MOVE_QUEUED.store(false, Ordering::Release);
+                let at = MOVE_AT.load(Ordering::Acquire);
+                (e.x, e.y) = ((at >> 16) as i16, at as i16);
             }
             if !ev.is_null() {
                 unsafe { ev.write(e) };

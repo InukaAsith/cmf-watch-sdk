@@ -15,7 +15,7 @@ use crate::ram::{self, ram, ROUTE};
 use crate::render::{self, View, BG, ROUTE as BLUE};
 use crate::scene::Scene;
 use cmf_wp2_app::storage::{Clean, Cleaned};
-use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, GPS, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, GPS, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::draw::{disc, line, ring, rrect};
 use cmf_wp2_ui::font;
@@ -161,6 +161,8 @@ struct Ui {
     list_top: usize,
     down: Option<(i32, i32, u32)>,
     held: bool,
+    /// the map dragged under the finger: its centre when the drag began
+    pan: Option<(i32, i32)>,
     note: [u8; 48],
     n_note: usize,
     note_at: u32,
@@ -1226,15 +1228,37 @@ impl Ui {
             TOUCH_DOWN => {
                 self.down = Some((i32::from(e.x), i32::from(e.y), now));
                 self.held = false;
+                self.pan = None;
+            }
+            // the map goes with the finger, a frame per batch of events (the loader keeps only the latest point)
+            TOUCH_MOVE if self.screen == Screen::Map && !self.held && self.loading.is_none() => {
+                let Some((x, y, _)) = self.down else { return };
+                let (dx, dy) = (i32::from(e.x) - x, i32::from(e.y) - y);
+                if self.pan.is_none() && dx.abs() + dy.abs() <= DRAG {
+                    return;
+                }
+                let from = *self.pan.get_or_insert(self.centre);
+                let k = self.k().max(1);
+                self.centre = (from.0 - dx * 256 / k, from.1 + dy * 256 / k);
+                self.follow = false;
+                self.dirty = true;
             }
             TOUCH_UP => {
                 let Some((x, y, _)) = self.down.take() else { return };
+                let pan = self.pan.take();
                 if self.held || self.loading.is_some() {
                     return;
                 }
                 let (ux, uy) = if (e.x, e.y) == (0, 0) { (x, y) } else { (i32::from(e.x), i32::from(e.y)) };
                 let (dx, dy) = (ux - x, uy - y);
                 match self.screen {
+                    // dragged: it ends where the finger lifts (a misplaced lift: where the last move left it)
+                    Screen::Map if pan.is_some() => {
+                        if (e.x, e.y) != (0, 0) {
+                            let (from, k) = (pan.unwrap_or(self.centre), self.k().max(1));
+                            self.centre = (from.0 - dx * 256 / k, from.1 + dy * 256 / k);
+                        }
+                    }
                     Screen::Map if dx.abs() + dy.abs() > DRAG => {
                         let k = self.k().max(1);
                         self.centre = (self.centre.0 - dx * 256 / k, self.centre.1 + dy * 256 / k);
@@ -1278,7 +1302,8 @@ impl Ui {
     fn timers(&mut self) {
         let now = self.api.now();
         if let Some((x, y, t)) = self.down {
-            if !self.held && self.screen == Screen::Map && now.wrapping_sub(t) >= HOLD_MS && self.loading.is_none() {
+            // (not while dragging the map)
+            if !self.held && self.pan.is_none() && self.screen == Screen::Map && now.wrapping_sub(t) >= HOLD_MS && self.loading.is_none() {
                 self.held = true;
                 let v = self.view();
                 let p = (self.centre.0 + (x - C) * 256 / v.k.max(1), self.centre.1 - (y - C) * 256 / v.k.max(1));
@@ -1581,6 +1606,7 @@ fn main(api: &'static Api) -> i32 {
         list_top: 0,
         down: None,
         held: false,
+        pan: None,
         note: [0; 48],
         n_note: 0,
         note_at: 0,
@@ -1610,12 +1636,16 @@ fn main(api: &'static Api) -> i32 {
         }
     }
     api.own_back(true);
+    // the map follows the finger as it moves (an older loader: on the lift)
+    api.touch_moves(true);
     ui.load_pack();
     // the watch's own GPS while the app is open (the loader turns it off on every way out)
     ui.gps_on = api.gps(true) >= 0;
     ui.draw();
     ui.send(b"R");
     loop {
+        // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
+        api.swipe_back(ui.screen == Screen::Keys);
         let e = api.event(if ui.clean.is_some() { 0 } else { ui.wait() });
         if ui.clean.is_some() {
             ui.clean_step();
