@@ -16,6 +16,10 @@ on:
         description: Store description, markdown (\n for a line break; empty keeps the live text; `both` gives it to both records)
         type: string
         required: false
+      notes:
+        description: What's new in FMC Companion, markdown (\n for a line break; empty generates it from the commits since the live release's tag)
+        type: string
+        required: false
 
 concurrency: fmc-release
 
@@ -31,6 +35,8 @@ jobs:
       loader_sha256: ${{ steps.publish.outputs.loader_sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the release tags: generated release notes start at the live release's tag
       # AGPL, used as an external tool only; the commit pyproject.toml's fwkit pin points at
       - uses: actions/checkout@v4
         with:
@@ -69,9 +75,11 @@ jobs:
           FMC_PUBLISHER_EMAIL: ${{ secrets.FMC_PUBLISHER_EMAIL }}
           FMC_PUBLISHER_PASSWORD: ${{ secrets.FMC_PUBLISHER_PASSWORD }}
           FMC_DESCRIPTION: ${{ inputs.description }}
+          FMC_NOTES: ${{ inputs.notes }}
           WHAT: ${{ inputs.what }}
         run: |
           FMC_DESCRIPTION=$(printf '%b' "$FMC_DESCRIPTION")
+          FMC_NOTES=$(printf '%b' "$FMC_NOTES")
           # ponytail: with `both`, a refused loader fails the run after the firmware draft is up; that draft
           # then stays on FMC unpublished until deleted in the admin UI
           if [ "$WHAT" != loader ]; then
@@ -105,7 +113,7 @@ jobs:
         run: |
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          # a GitHub release per tag is the changelog FMC Companion shows: the description, then the commits since the
+          # a GitHub release per tag (FMC Companion reads firmwares.changelog, not these): the description, then the commits since the
           # previous tag of the same kind. The firmware's has no file (the image is the vendor's: FMC only)
           release() {  # tag title notes-file [gh release create args: files, flags]
             prev=$(git tag --list "${1%%[0-9]*}*" --sort=-creatordate | grep -vx "$1" | head -1)
