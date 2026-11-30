@@ -191,13 +191,14 @@ SDK: `Api::gps(&self, on: bool) -> i32`, `Api::gps_fix(&self) -> Option<GpsFix>`
   kept. An app derives speed and course from successive fixes (`gps-probe` does speed). `None` while the app has not
   asked for the GPS, and on an older loader.
 - `gps(false)` turns it off and queues one GPS event with `x` 0. Returns 0, or `-22` on an older loader.
-- The loader turns the GPS off (mode 0) on exit, crash, force stop and view delete. Since loader 7 a `PAUSE` (a
-  popup over the app) keeps it on, as the stock workouts do: a restart would lose the fix. A new launch starts with it off. One start per hold, one stop at its end (`wp2_core::gps::Hold`, the
+- The loader turns the GPS off (mode 0) on exit, crash, force stop, view delete and `PAUSE`, and on again on
+  `RESUME`. A new launch starts with it off. One start per hold, one stop at its end (`wp2_core::gps::Hold`, the
   heart rate's rule).
 - **A GPS the stock already runs is only read.** The stock keeps no request count for the GPS: one mode, and any
   `0` powers the receiver down (`docs/recon.md`, "GPS", Ownership). If the mode in force (`0x380443F5`) is non-zero
   when the app asks, the loader never writes `0x63` for that hold, so an app cannot cut a stock workout's GPS. In
-  the other direction a stock workout cannot start while the app is in the foreground.
+  the other direction a stock workout cannot start while the app is in the foreground; on `PAUSE` the loader has
+  already turned its own GPS off.
 
 ### Wire format
 
@@ -463,10 +464,13 @@ SDK: `Api::file_read(name, skip, buf)`, `Api::file_write(name, data, append)`, `
   marker (files from before markers) makes them this app's. When the menu lists the apps, a slot with a marker and
   no app (removed) loses its files and the marker. The stub's DELETE is unchanged.
 - `file_write` takes at most `FILE_CHUNK` bytes and writes NAND synchronously; append more for a bigger file.
-- The file a read leaves open is closed before a write and when the app ends.
+- The file a read leaves open is closed before a write and when the app ends. NAND work runs on the UI thread, as
+  storage inspection does: a force stop never aborts it midway.
 
 Wire format: FILE record `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`, alone in a batch, in the app block. `cmd` 1
-read, `rest` = `ptr u32, cap u32` (LE, a buffer in the app block) → bytes read; 2 write (replaces), 3 append, `rest`
+read, `rest` = `skip u32` (LE) → bytes read, which land in the record itself from its first byte, up to the
+record's length (the SDK sends what the caller has room for, so the loader's open file stays at the next read's
+byte); 2 write (replaces), 3 append, `rest`
 = the data → bytes written; 4 delete; 5 the emoji font (below).
 
 ## Emoji (loader 6, no ABI bump)
@@ -519,5 +523,4 @@ Wire format: AUDIO `cmd` 6 MIC OPEN, 7 MIC READ `[ptr u32, len u32]`, 8 MIC CLOS
 The loader draws a top line over every app, as the stock workouts do: the time (12-hour, once the phone set the
 clock) and, while the app holds the GPS, its strength in three bars. LVGL objects over the app's image or LVGL root
 (`fw/wp2-loader/src/status.rs`): the app's pixels are never touched and touches go through. It sits centred at
-y = 4, about 72 px wide; apps keep their titles clear of it. Refreshed every 500 ms. A pause no longer drops the
-app's GPS hold (the bars come back on `RESUME`).
+y = 4, about 72 px wide; apps keep their titles clear of it. Refreshed every 500 ms.

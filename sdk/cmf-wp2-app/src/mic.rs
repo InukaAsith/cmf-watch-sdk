@@ -1,6 +1,6 @@
 //! Speech from the mic ([`Api::mic_open`]) as 8 kHz mono: what voice typing and voice notes send to the phone (IMA
 //! ADPCM, 4 KB/s). The loader passes on what the stock recorder makes, 16 kHz mono (as the emulator gives it) or
-//! two channels (as the stock's factory test splits it): the first 400 ms tell them apart by the byte rate, then
+//! two channels (as the stock's factory test splits it): 400 ms tell them apart by the byte rate, then
 //! channel 0 is taken and each two samples averaged. An automatic gain brings speech to a steady level: the real
 //! watch's mic is quiet (speech peaks near 3500 of 32767, measured 2026-11-26).
 
@@ -14,6 +14,8 @@ const STEREO_RATE: u32 = 48000;
 pub struct Voice {
     start: u32,
     bytes: u32,
+    /// when the measuring began and `bytes` then: once the backlog since the open was read
+    from: Option<(u32, u32)>,
     /// 0 still measuring, else 1 or 2
     pub channels: u8,
     /// samples seen, for the channel of each
@@ -38,7 +40,7 @@ static mut RAW: [u8; READ] = [0; READ];
 impl Voice {
     pub fn start(api: &Api) -> (Voice, i32) {
         let rc = api.mic_open();
-        (Voice { start: api.now(), bytes: 0, channels: 0, seen: 0, pend: None, level: 0, env: 0, gain: GAIN_MAX }, rc)
+        (Voice { start: api.now(), bytes: 0, from: None, channels: 0, seen: 0, pend: None, level: 0, env: 0, gain: GAIN_MAX }, rc)
     }
 
     pub fn stop(api: &Api) {
@@ -69,12 +71,22 @@ impl Voice {
         }
         self.bytes += n as u32;
         if self.channels == 0 {
-            let ms = api.now().wrapping_sub(self.start);
+            // not from the open: the first reads drain what piled up meanwhile (the start-up delay, a ring that may
+            // have overflowed), which is no rate; the window starts once a read comes back short
+            let now = api.now();
+            let Some((t0, b0)) = self.from else {
+                if (n as usize) < READ {
+                    self.from = Some((now, self.bytes));
+                }
+                self.seen += n as u32 / 2;
+                return n;
+            };
+            let ms = now.wrapping_sub(t0);
             if ms < MEASURE_MS {
                 self.seen += n as u32 / 2;
                 return n;
             }
-            self.channels = if self.bytes * 1000 / ms.max(1) > STEREO_RATE { 2 } else { 1 };
+            self.channels = if (self.bytes - b0) * 1000 / ms > STEREO_RATE { 2 } else { 1 };
         }
         for s in raw[..n as usize].chunks_exact(2) {
             let ch = self.seen % u32::from(self.channels);

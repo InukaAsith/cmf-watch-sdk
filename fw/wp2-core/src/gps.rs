@@ -55,7 +55,8 @@ fn scaled(neg: bool, exp: i32, m: u64, bias: i32, frac: u64, max: i32, scale: u3
     }
     let sat = if neg { i32::MIN } else { i32::MAX };
     if exp == max || exp >= bias {
-        // infinite, or at least 2^(mantissa bits): beyond any i32 once scaled
+        // infinite, or at least 2^(mantissa bits): saturated (for an f32 × 10 that is from 8.4e6, far past any GPS
+        // altitude; an f64 there is past any i32 once scaled)
         return sat;
     }
     let p = u128::from(m) * u128::from(scale);

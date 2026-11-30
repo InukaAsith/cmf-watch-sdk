@@ -17,7 +17,8 @@ impl Ask {
 
     /// ms to the next ask (None: answered, or given up): the longest an event wait may be.
     pub fn wait(&self, now: u32) -> Option<u32> {
-        self.at.map(|t| t.wrapping_sub(now).min(Self::EVERY))
+        // overdue: 0, not the wrapped difference
+        self.at.map(|t| (t.wrapping_sub(now) as i32).clamp(0, Self::EVERY as i32) as u32)
     }
 
     /// true: time to ask again (call after each event or timeout).
@@ -47,6 +48,7 @@ mod tests {
         let mut a = Ask::new(0, 2);
         assert!(!a.due(2999));
         assert_eq!(a.wait(1000), Some(2000));
+        assert_eq!(a.wait(3500), Some(0));
         assert!(a.due(3000));
         assert!(a.due(6000));
         assert_eq!(a.wait(6000), None);

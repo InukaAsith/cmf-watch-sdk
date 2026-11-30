@@ -10,6 +10,8 @@ type Obj = *mut c_void;
 const FLAG_HIDDEN: u32 = 1;
 const FLAG_CLICKABLE: u32 = 2;
 const FLAG_SCROLLABLE: u32 = 1 << 4;
+// LV_OBJ_FLAG_FLOATING (8.3): out of the parent's layout (an app's flex root) and its scrolling
+const FLAG_FLOATING: u32 = 1 << 18;
 const LV_STYLE_BORDER_WIDTH: u32 = 0x32;
 const LV_STYLE_SHADOW_WIDTH: u32 = 0x50;
 const TEXT_ALIGN_CENTER: u32 = 2;
@@ -82,6 +84,7 @@ pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
         let o = stock!(LV_OBJ_CREATE, fn(Obj) -> Obj)(parent);
         stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(o, BAR_W, BAR_H);
         stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(o, FLAG_CLICKABLE | FLAG_SCROLLABLE);
+        stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(o, FLAG_FLOATING);
         style(o, LV_STYLE_BG_OPA, 0xFF);
         style(o, LV_STYLE_BORDER_WIDTH, 0);
         style(o, LV_STYLE_SHADOW_WIDTH, 0);
@@ -90,6 +93,7 @@ pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
     }
     let l = stock!(LV_LABEL_CREATE, fn(Obj) -> Obj)(parent);
     stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(l, FLAG_CLICKABLE | FLAG_SCROLLABLE);
+    stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(l, FLAG_FLOATING);
     stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(l, LABEL_W, 30);
     style(l, LV_STYLE_TEXT_FONT, s.font.as_ptr() as u32);
     style(l, LV_STYLE_TEXT_COLOR, WHITE);
@@ -98,6 +102,15 @@ pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
     s.label = l;
     (s.minute, s.level, s.at) = (0xFFFE, 0xFE, 0);
     update(crate::app::millis(), true);
+}
+
+/// After an app's batch: objects it made on `parent` since draw over the bar, so the bar is made again on top
+/// (LVGL's move_foreground has no known address in the stock). The label is the bar's last object.
+pub fn raise(parent: Obj) { #[cfg(feature = "wp3")] return;
+    let s = st();
+    if !parent.is_null() && s.parent == parent && stock!(LV_OBJ_GET_CHILD, fn(Obj, i32) -> Obj)(parent, -1) != s.label {
+        attach(parent);
+    }
 }
 
 /// The objects went with their parent (app exit): forget them, close the font.

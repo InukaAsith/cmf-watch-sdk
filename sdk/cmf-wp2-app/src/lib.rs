@@ -570,7 +570,8 @@ pub const FILE_CHUNK: usize = FILE_BATCH - 6 - FILE_NAME_MAX;
 static mut FILE_REC: [u8; FILE_BATCH] = [0; FILE_BATCH];
 
 impl Api {
-    fn file_rec(&self, cmd: u8, name: &str, rest: &[u8], whole: bool) -> (i32, &'static [u8]) {
+    /// `cap`: the record's length for a read (the bytes land in it), 0 for the exact record.
+    fn file_rec(&self, cmd: u8, name: &str, rest: &[u8], cap: usize) -> (i32, &'static [u8]) {
         let n = name.len();
         if self.abi_minor < 2 || n == 0 || n > FILE_NAME_MAX || 6 + n + rest.len() > FILE_BATCH {
             return (-22, &[]);
@@ -580,57 +581,50 @@ impl Api {
         r[..6].copy_from_slice(&[0x16, 0, 0, 0, cmd, n as u8]);
         r[6..6 + n].copy_from_slice(name.as_bytes());
         r[6 + n..6 + n + rest.len()].copy_from_slice(rest);
-        let len = if whole { FILE_BATCH } else { 6 + n + rest.len() };
+        let len = cap.clamp(6 + n + rest.len(), FILE_BATCH);
         let rc = (self.lv_submit)(r.as_ptr(), len);
-        (rc, &r[..rc.clamp(0, FILE_BATCH as i32) as usize])
+        (rc, &r[..rc.clamp(0, len as i32) as usize])
+    }
+
+    fn read_chunks(&self, cmd: u8, name: &str, skip: usize, buf: &mut [u8]) -> i32 {
+        let mut got = 0;
+        while got < buf.len() {
+            // only what is left: the loader's open file then stands at the next call's byte (no reopen and re-skip)
+            let want = (buf.len() - got).clamp(10 + name.len(), FILE_BATCH);
+            let (rc, data) = self.file_rec(cmd, name, &((skip + got) as u32).to_le_bytes(), want);
+            if rc < 0 {
+                return if got > 0 { got as i32 } else { rc };
+            }
+            let k = data.len().min(buf.len() - got);
+            buf[got..got + k].copy_from_slice(&data[..k]);
+            got += k;
+            if data.len() < want {
+                break;
+            }
+        }
+        got as i32
     }
 
     /// Reads the app's own file `name` from byte `skip` into `buf`: bytes read, or < 0 (no such file). Big data that
     /// does not fit the 4 KiB [`Api::save`] blob, such as offline map tiles. Needs a loader with FILE (-22 before).
     pub fn file_read(&self, name: &str, skip: usize, buf: &mut [u8]) -> i32 {
-        let mut got = 0;
-        while got < buf.len() {
-            let (rc, data) = self.file_rec(1, name, &((skip + got) as u32).to_le_bytes(), true);
-            if rc < 0 {
-                return if got > 0 { got as i32 } else { rc };
-            }
-            let k = data.len().min(buf.len() - got);
-            buf[got..got + k].copy_from_slice(&data[..k]);
-            got += k;
-            if data.len() < FILE_BATCH {
-                break;
-            }
-        }
-        got as i32
+        self.read_chunks(1, name, skip, buf)
     }
 
     /// Writes `data` (at most [`FILE_CHUNK`] bytes) to the app's file `name`, replacing it, or after its end with
     /// `append`. Writes NAND synchronously.
     pub fn file_write(&self, name: &str, data: &[u8], append: bool) -> i32 {
-        self.file_rec(if append { 3 } else { 2 }, name, data, false).0
+        self.file_rec(if append { 3 } else { 2 }, name, data, 0).0
     }
 
     /// Reads the watch's own emoji font (`/NAND:C/emoji28.font`, read-only: the 52 emoji the stock notifications
     /// draw) from byte `skip`, as [`Api::file_read`]. `-22` on a loader before 6.
     pub fn emoji_read(&self, skip: usize, buf: &mut [u8]) -> i32 {
-        let mut got = 0;
-        while got < buf.len() {
-            let (rc, data) = self.file_rec(5, "emoji", &((skip + got) as u32).to_le_bytes(), true);
-            if rc < 0 {
-                return if got > 0 { got as i32 } else { rc };
-            }
-            let k = data.len().min(buf.len() - got);
-            buf[got..got + k].copy_from_slice(&data[..k]);
-            got += k;
-            if data.len() < FILE_BATCH {
-                break;
-            }
-        }
-        got as i32
+        self.read_chunks(5, "emoji", skip, buf)
     }
 
     pub fn file_delete(&self, name: &str) -> i32 {
-        self.file_rec(4, name, &[], false).0
+        self.file_rec(4, name, &[], 0).0
     }
 }
 
@@ -742,14 +736,19 @@ macro_rules! app_icon {
         /// The simulator: the icon as `scripts/build-app` built it for the watch, if it is there.
         #[allow(dead_code)]
         pub(crate) fn app_icon_bytes() -> &'static [u8] {
-            let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/icons/", env!("CARGO_PKG_NAME"), ".wp2icon");
-            std::fs::read(p).map(|v| &*std::boxed::Box::leak(v.into_boxed_slice())).unwrap_or(&[])
+            app_icon_ram()
         }
 
+        /// Read once, as the watch's one image: what the app writes there it reads back.
         #[allow(dead_code)]
         pub(crate) fn app_icon_ram() -> &'static mut [u8] {
-            let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/icons/", env!("CARGO_PKG_NAME"), ".wp2icon");
-            std::boxed::Box::leak(std::fs::read(p).unwrap_or_default().into_boxed_slice())
+            static ICON: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+            let &(at, len) = ICON.get_or_init(|| {
+                let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/icons/", env!("CARGO_PKG_NAME"), ".wp2icon");
+                let b = std::boxed::Box::leak(std::fs::read(p).unwrap_or_default().into_boxed_slice());
+                (b.as_mut_ptr() as usize, b.len())
+            });
+            unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) }
         }
     };
 }

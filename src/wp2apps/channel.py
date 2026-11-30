@@ -157,6 +157,8 @@ class Pipe:
                 (status,) = await self._replies(1, 3.0)
             except TimeoutError:
                 retry[:0], flight = flight, []  # lost on the way: all of them again
+                while not self.session.frames.empty():  # their late replies would match the resent frames
+                    self.session.frames.get_nowait()
                 continue
             k = flight.pop(0)
             if status == Status.OK:

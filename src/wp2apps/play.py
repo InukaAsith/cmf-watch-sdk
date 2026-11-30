@@ -25,13 +25,14 @@ GROUP = channel.WINDOW
 
 
 def pcm16k(path: Path, start: float = 0.0, seconds: float | None = None) -> list[int]:
-    """The file as 16 kHz mono i16 samples."""
+    """The file as RATE mono i16 samples."""
     if path.suffix.lower() == ".wav":
         with wave.open(str(path)) as w:
             if (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (RATE, 1, 2):
                 return _cut(_samples(w.readframes(w.getnframes())), start, seconds)
     if not shutil.which("afconvert"):
-        raise SystemExit("afconvert (macOS) is needed to read this file; give a 16 kHz mono 16-bit WAV instead")
+        raise SystemExit(f"afconvert (macOS) is needed to read this file; give a {RATE} Hz mono 16-bit WAV instead"
+                         f" (ffmpeg -i IN -ac 1 -ar {RATE} -sample_fmt s16 OUT.wav)")
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "pcm.wav"
         subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{RATE}", "-c", "1", str(path), str(out)],
@@ -69,6 +70,11 @@ def messages(samples: list[int], enc: "adpcm.Encoder | None" = None, seq0: int =
     return out
 
 
+def unwrap(prev: int, seq: int) -> int:
+    """The app's u16 `next` as the absolute block index nearest `prev` (the stream runs past 65536 blocks)."""
+    return prev + (seq - prev + 0x8000) % 0x10000 - 0x8000
+
+
 async def _credit(session, credit: dict, wait: float) -> None:
     """Takes the app's `F next room` reports; polls with PING so its EVENTs come back (docs/abi-1.1.md)."""
     if not session.events.empty():
@@ -81,7 +87,7 @@ async def _credit(session, credit: dict, wait: float) -> None:
             return
     m = channel.message(session.key, body)
     if m.data[:1] == b"F" and len(m.data) == 4:
-        credit["next"] = int.from_bytes(m.data[1:3], "little")
+        credit["next"] = unwrap(credit["next"], int.from_bytes(m.data[1:3], "little"))
         credit["room"] = m.data[3]
         credit["most"] = max(credit.get("most", 0), m.data[3])
         credit["seen"] = True

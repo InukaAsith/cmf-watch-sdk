@@ -619,8 +619,8 @@ pub fn sensor(buf: &[u8]) -> Option<(u8, bool)> {
 }
 
 /// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
-/// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `ptr: u32, cap: u32`
-/// LE (a buffer in the app block) → bytes read; 2 write (replaces), 3 append, rest = the data → bytes written;
+/// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `skip: u32` LE → bytes
+/// read, which land in the record itself from its first byte (as many as the record is long); 2 write (replaces), 3 append, rest = the data → bytes written;
 /// 4 delete. Names: 1..=FILE_NAME_MAX of `[a-z0-9_.]`. On an older loader op 0x16 is `Malformed` (-22).
 #[derive(Debug, PartialEq)]
 pub enum FileCmd<'a> {

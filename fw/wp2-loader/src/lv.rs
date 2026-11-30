@@ -164,9 +164,6 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
     if lvcmd::page_query(unsafe { core::slice::from_raw_parts(buf, len) }) {
         return crate::app::ON_PAGE.load(Ordering::Acquire) as i32;
     }
-    if let Some(cmd) = lvcmd::file(unsafe { core::slice::from_raw_parts(buf, len) }) {
-        return crate::svc::file(cmd, (buf as *mut u8, len));
-    }
     if let Some(rec) = lvcmd::widget(unsafe { core::slice::from_raw_parts(buf, len) }) {
         // a v2 record the running stub cannot draw (or a malformed one): -22, so the app falls back to v1
         if !wp2_core::widget::accepts(rec, crate::plat::stub_ram().version()) {
@@ -211,6 +208,9 @@ pub fn tick() {
     let result = if wp2_core::storage::request(buf).is_some() {
         // the request lies in the app block (checked in submit): its response space is the app's to overwrite
         crate::storage::execute(unsafe { core::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) })
+    } else if let Some(cmd) = lvcmd::file(buf) {
+        // FILE as well; a read lands in the record (in the app block, checked in submit)
+        crate::svc::file(cmd, (buf.as_ptr() as *mut u8, buf.len()))
     } else {
         run(buf)
     };
@@ -236,6 +236,7 @@ fn run(buf: &[u8]) -> i32 {
         }
         lvcmd::apply(&mut st().table, &r);
     }
+    crate::status::raise(root());
     0
 }
 

@@ -33,9 +33,9 @@ fn stock_on() -> bool {
 
 // UI thread
 pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
-    // a pause (a popup over the app) keeps it, as the stock workouts do: a restart would lose the fix
-    let _ = paused;
-    let want = WANT.load(Ordering::Acquire) && running;
+    // off on a pause too: a stock workout started from a popup sees mode 1 and only reads, and the app's end must not
+    // then write 0 under it
+    let want = WANT.load(Ordering::Acquire) && running && !paused;
     let s = unsafe { (*addr_of_mut!(HOLD)).tick(millis(), want, stock_on()) };
     if s.start {
         set_mode(MODE_ON);

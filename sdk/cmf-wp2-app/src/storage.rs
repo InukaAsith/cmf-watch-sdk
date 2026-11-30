@@ -222,6 +222,9 @@ pub struct Clean<'a> {
     /// files deleted so far
     pub deleted: u16,
     started: bool,
+    /// `clean_probe_<8 hex>`: this clean's own, so another slot's leftover probe (a clean that was force-stopped)
+    /// never gives the prefix
+    probe: [u8; PROBE_LEN],
 }
 
 /// How a clean ended.
@@ -235,7 +238,7 @@ pub enum Cleaned {
     Failed(i32),
 }
 
-const PROBE: &str = "clean_probe";
+const PROBE_LEN: usize = 20;
 
 /// `name` of a FILE-service path `…/wp2apps/<slot hex>_<name>`.
 fn file_name(path: &str) -> Option<&str> {
@@ -247,11 +250,21 @@ fn file_name(path: &str) -> Option<&str> {
 impl<'a> Clean<'a> {
     pub fn new(api: &'a Api) -> Result<Self, i32> {
         let st = Storage::open(api)?;
-        let rc = api.file_write(PROBE, b"1", false);
+        let mut probe = *b"clean_probe_00000000";
+        let t = api.now();
+        for (i, c) in probe[12..].iter_mut().enumerate() {
+            *c = b"0123456789abcdef"[(t >> (28 - 4 * i) & 15) as usize];
+        }
+        let c = Clean { st, api, round: 0, found: 0, deleted: 0, started: false, probe };
+        let rc = api.file_write(c.probe(), b"1", false);
         if rc < 0 {
             return Err(rc);
         }
-        Ok(Clean { st, api, round: 0, found: 0, deleted: 0, started: false })
+        Ok(c)
+    }
+
+    fn probe(&self) -> &str {
+        core::str::from_utf8(&self.probe).unwrap_or("clean_probe")
     }
 
     /// One scan step (or, at a scan's end, the deletes); `Some` when finished.
@@ -277,7 +290,7 @@ impl<'a> Clean<'a> {
         let mut plen = 0;
         for i in 0..p.files {
             let Ok(f) = self.st.file(i) else { continue };
-            if let Some(dir) = f.path().strip_suffix(PROBE) {
+            if let Some(dir) = f.path().strip_suffix(self.probe()) {
                 prefix[..dir.len()].copy_from_slice(dir.as_bytes());
                 plen = dir.len();
                 break;
@@ -292,7 +305,7 @@ impl<'a> Clean<'a> {
                 file_name(f.path())
             };
             let Some(name) = name else { continue };
-            if name.is_empty() || name == PROBE {
+            if name.is_empty() || name == self.probe() {
                 continue;
             }
             if self.api.file_delete(name) >= 0 {
@@ -312,7 +325,7 @@ impl<'a> Clean<'a> {
 
     fn finish(&mut self, r: Cleaned) -> Cleaned {
         let _ = self.st.cancel_scan();
-        let _ = self.api.file_delete(PROBE);
+        let _ = self.api.file_delete(self.probe());
         r
     }
 }
