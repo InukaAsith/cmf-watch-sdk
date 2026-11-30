@@ -69,9 +69,9 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(package.features(with_icon), [])
 
     def test_size_limits(self):
-        self.assertEqual((package.APP_SIZE, package.LOADER_SIZE), (0x20000, 0x10000))
-        package.pack(b"\0" * 16, name="loader", version=1, kind=package.KIND_LOADER)
-        for kind, size in ((package.KIND_APP, 0x20001), (package.KIND_LOADER, 0x10001)):
+        self.assertEqual((package.APP_SIZE, package.LOADER_SIZE), (0x20000, 0x20000))
+        package.pack(b"\0" * 0x10001, name="loader", version=1, kind=package.KIND_LOADER)
+        for kind, size in ((package.KIND_APP, 0x20001), (package.KIND_LOADER, 0x20001)):
             with self.assertRaises(ValueError):
                 package.pack(b"\0" * size, name="x", version=1, kind=kind)
 

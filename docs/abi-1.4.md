@@ -382,6 +382,12 @@ can't be read back. So the stub answers its own release:
   trailer for a stub before 10. An icon index below 16 that the package lacks leaves that column without an icon and
   does not cost the card (so a package stored stripped keeps its card over the OTA); 16..254 is malformed. Stub 10 is
   `0x3D38` bytes.
+- Stub 11 (no ABI bump; the Watch Pro 2 and Watch 3 Pro stubs share `wp2_core::layout`): `LOADER_SIZE` is 128 KiB (was 64 KiB). The limit was a budget left from the first memory
+  map's fixed reserve; the stub allocates exactly the image from `ResFbHeap` (`heap::alloc` checks the free list
+  first, so a loader that does not fit is `E_NOMEM`, not a reboot), and only while the loader's view is open. A
+  stub up to 10 refuses a bigger loader (`BEGIN` `BadRequest` past `64 + 2 × 64 KiB`, else `END` `Invalid`) and keeps
+  the installed one. Hosts read the stub version first and install a loader over 64 KiB only on stub 11 or later
+  (`install.install`). Order: the OTA (stub 11), then the loader.
 
 ## 16 app slots (stub 8, loader of 2026-11-19, no ABI bump)
 
@@ -405,7 +411,7 @@ can't be read back. So the stub answers its own release:
   out of the menu (they still answer `INFO` and can be removed).
 - **NAND space.** A package is at most `64 + 2 × 128 KiB` (`BEGIN` limit), in practice image + relocations ≈ the
   image: 16 × 128 KiB = 2 MiB, plus per slot `.dat` 4 KiB (+ `.new` 4 KiB during a save) and a 64 B `.wgt`, each
-  at least one 2 KiB cluster, plus the loader (64 KiB) and one `.tmp` during an install: ≈ 2.4 MiB with full-size
+  at least one 2 KiB cluster, plus the loader (up to 128 KiB) and one `.tmp` during an install: ≈ 2.4 MiB with full-size
   apps, ≈ 4.4 MiB in the theoretical worst case. The emulator's `/NAND:` (Zephyr `statvfs` through the mount API
   `+0x44`, `tests/test_slots16_e2e.py`) is a 9.75 MiB FAT, 2 KiB clusters: 9.69 MiB free with the loader, 9.19 MiB
   after 15 × 33 KiB + 2 KiB apps. That is the emulator's NAND fixture; the real watch was not measured (read-only
