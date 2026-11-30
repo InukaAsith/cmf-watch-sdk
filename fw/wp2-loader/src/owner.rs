@@ -10,7 +10,7 @@ use wp2_core::layout::{owner_path, DIR};
 use wp2_core::stock;
 
 /// The slot's app now is `name` (its package header's name field, NUL-padded).
-pub fn adopt(slot: u8, name: &[u8; 24]) {
+pub fn adopt(slot: u8, name: &[u8; 24]) { #[cfg(feature = "wp3")] return;
     let path = owner_path(slot);
     let mut f: fs::File = [0; 0x2C];
     let mut was = [0u8; 24];
@@ -32,7 +32,7 @@ pub fn adopt(slot: u8, name: &[u8; 24]) {
 }
 
 /// The menu found apps in the slots of `present` (bits): the named files of a slot left empty go.
-pub fn sweep(present: u16, slots: u8) {
+pub fn sweep(present: u16, slots: u8) { #[cfg(feature = "wp3")] return;
     let mut f: fs::File = [0; 0x2C];
     let mut gone = 0u16;
     for slot in 0..slots.min(16) {

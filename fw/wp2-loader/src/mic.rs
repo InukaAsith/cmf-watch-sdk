@@ -30,7 +30,7 @@ static REC: AtomicU32 = AtomicU32::new(0);
 static STREAM: AtomicU32 = AtomicU32::new(0);
 
 // app thread
-pub fn request(cmd: AudioCmd) -> i32 {
+pub fn request(cmd: AudioCmd) -> i32 { #[cfg(feature = "wp3")] return -22; // not ported to the Watch 3 Pro
     match cmd {
         AudioCmd::MicOpen => {
             ERROR.store(0, Ordering::Relaxed);
@@ -106,7 +106,7 @@ fn open() {
 }
 
 // UI tick
-pub fn tick(running: bool, paused: bool) {
+pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
     let want = WANT.load(Ordering::Acquire);
     if !running || paused || !want {
         close();
@@ -142,7 +142,7 @@ pub fn tick(running: bool, paused: bool) {
 }
 
 // UI thread, app thread aborted
-pub fn stop() {
+pub fn stop() { #[cfg(feature = "wp3")] return;
     WANT.store(false, Ordering::Release);
     close();
     ERROR.store(0, Ordering::Relaxed);

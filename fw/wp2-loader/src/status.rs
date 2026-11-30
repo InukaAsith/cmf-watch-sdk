@@ -58,7 +58,7 @@ fn style(obj: Obj, prop: u32, value: u32) {
 }
 
 /// The bar on `parent` (the app's image, then its LVGL root if it makes one): any old one goes first.
-pub fn attach(parent: Obj) {
+pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
     let s = st();
     if !s.parent.is_null() {
         for o in [s.label, s.bars[0], s.bars[1], s.bars[2]] {
@@ -101,7 +101,7 @@ pub fn attach(parent: Obj) {
 }
 
 /// The objects went with their parent (app exit): forget them, close the font.
-pub fn detach() {
+pub fn detach() { #[cfg(feature = "wp3")] return;
     let s = st();
     s.parent = null_mut();
     s.label = null_mut();
@@ -113,7 +113,7 @@ pub fn detach() {
 }
 
 /// UI thread, every tick: the time and the GPS bars, twice a second.
-pub fn tick() {
+pub fn tick() { #[cfg(feature = "wp3")] return;
     update(crate::app::millis(), false);
 }
 

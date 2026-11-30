@@ -3,11 +3,19 @@
 
   publish-fmc draft firmware target/fw-wp2.bin   checks, uploads a new unpublished record, prints its id
   publish-fmc draft loader target/loader.wp2app
+  publish-fmc draft firmware target/fw-wp3.bin wp3   the same for the Watch 3 Pro (its own FMC records)
   publish-fmc promote DRAFT_ID SHA256 OUT_DIR    the draft's image onto the live record, the draft deleted;
-                                                 leaves the image in OUT_DIR, prints the git tag
+                                                 leaves the image and the description
+                                                 (<kind>-notes.md) in OUT_DIR, prints the git tag
+  publish-fmc notes firmware|loader TAG          prints the release notes generated since TAG (dry run)
 
 Env: FMC_PUBLISHER_EMAIL, FMC_PUBLISHER_PASSWORD (a `publishers` account), FMC_URL (default prod),
-FMC_DESCRIPTION (markdown; empty keeps the live record's), GITHUB_SHA.
+FMC_DESCRIPTION (markdown; empty keeps the live record's), FMC_NOTES (markdown; empty: generated), GITHUB_SHA.
+Watch 3 Pro: FMC_LIVE_PATCHED_WP3, FMC_LIVE_LOADER_WP3, the ids of its two live records (created once in the FMC
+admin UI, with a version such as 1.0.1.77-wp3.0 and stub 0); without them a wp3 draft is refused.
+
+Release notes go into `firmwares.changelog` ([{version, stub?, notes}], newest first), which FMC Companion shows under
+What's new. Generated notes are the subjects of the commits since the live release's tag that touch its sources.
 """
 import datetime
 import hashlib
@@ -24,12 +32,18 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = os.environ.get("FMC_URL", "https://fmc.freethinkel.dev").rstrip("/")
-LIVE = {"patched": "kqbnulphohzw2wb", "loader": "bfe60t13x4bgbgc"}  # the records the store shows
+LIVE = {  # the records the store shows, per model
+    "wp2": {"patched": "kqbnulphohzw2wb", "loader": "bfe60t13x4bgbgc"},
+    "wp3": {"patched": os.environ.get("FMC_LIVE_PATCHED_WP3", ""), "loader": os.environ.get("FMC_LIVE_LOADER_WP3", "")},
+}
 KIND = {"firmware": "patched", "loader": "loader"}
 SOURCE = {"patched": "https://github.com/cmf-tech-community/cmf-watch-sdk",
           "loader": "https://github.com/cmf-tech-community/cmf-watch-sdk/tree/main/fw/wp2-loader"}
-BOARD = "jx402_01_3089c"  # Watch Pro 2; fmc_frontend ota-image.ts reads it at 0x60
+BOARD = {"wp2": "jx402_01_3089c", "wp3": "jx402_08"}  # fmc_frontend ota-image.ts reads it at 0x60
+LOADER_MODEL = {"wp2": 0, "wp3": 2}  # package header byte 0x38 (wp2apps pack --model)
 RECORDS = "/api/collections/firmwares/records"
+PATHS = {"wp2": {"patched": ["fw/wp2-stub", "fw/wp2-core"], "loader": ["fw/wp2-loader", "fw/wp2-core"]},
+         "wp3": {"patched": ["fw/wp3-stub", "fw/wp2-core"], "loader": ["fw/wp2-loader", "fw/wp2-core"]}}
 
 
 def call(method, path, token="", fields=None, image=None, body=None):
@@ -70,15 +84,50 @@ def stub_version():
     return int(re.search(r"STUB_VERSION: u32 = (\d+);", (ROOT / "fw/wp2-core/src/layout.rs").read_text())[1])
 
 
-def draft(what, path):
-    kind, data, token = KIND[what], Path(path).read_bytes(), login()
-    live = call("GET", f"{RECORDS}/{LIVE[kind]}", token)
+def live_id(model, kind):
+    need(model in LIVE, f"unknown model {model!r}")
+    need(LIVE[model][kind], f"no live {kind} record for {model}: set FMC_LIVE_{kind.upper()}_{model.upper()}")
+    return LIVE[model][kind]
+
+
+def tag_of(rec, model="wp2"):
+    tag = f"stub-v{rec['stub']}" if rec["kind"] == "patched" else f"loader-{rec['version']}"
+    return tag if model == "wp2" else f"{model}-{tag}"  # wp2 tags unchanged
+
+
+def note(subject):
+    """'feat(loader,sdk): GPS for apps (#21)' -> '- GPS for apps.'"""
+    s = re.sub(r"^\w+(\([^)]*\))?!?:\s*", "", subject)
+    s = re.sub(r"\s*\(#\d+\)$", "", s).strip().rstrip(".")
+    return f"- {s[:1].upper()}{s[1:]}." if s else ""
+
+
+def notes_since(kind, tag, model="wp2"):
+    # ponytail: commit subjects as written; FMC_NOTES overrides when they read too technical
+    have = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"], cwd=ROOT, capture_output=True)
+    need(have.returncode == 0, f"no tag {tag} (a model's first release, or a checkout without tags): set FMC_NOTES")
+    log = subprocess.run(["git", "log", "--no-merges", "--format=%s", f"{tag}..HEAD", "--", *PATHS[model][kind]],
+                         cwd=ROOT, capture_output=True, text=True)
+    need(log.returncode == 0, f"git log {tag}..HEAD: {log.stderr.strip()} (the checkout needs the tags)")
+    return "\n".join(n for n in map(note, log.stdout.splitlines()) if n)
+
+
+def changelog(live, version, stub, notes):
+    entry = {"version": version, "notes": notes} | ({"stub": stub} if live["kind"] == "patched" else {})
+    return [entry] + [e for e in live.get("changelog") or [] if e.get("version") != version]
+
+
+def draft(what, path, model="wp2"):
+    kind, data = KIND[what], Path(path).read_bytes()
+    lid = live_id(model, kind)
+    token = login()
+    live = call("GET", f"{RECORDS}/{lid}", token)
     sha7 = os.environ["GITHUB_SHA"][:7]
     if kind == "patched":
         stub = stub_version()
         need(stub > live["stub"], f"STUB_VERSION {stub} is not above the live record's stub {live['stub']}")
         board = data[0x60:0x60 + 28].split(b"\0")[0].decode(errors="replace")
-        need(board == BOARD, f"the image is for board {board!r}, not {BOARD}")
+        need(board == BOARD[model], f"the image is for board {board!r}, not {BOARD[model]}")
         verify = subprocess.run(["uv", "run", "--locked", "fwkit", "verify", path], cwd=ROOT, capture_output=True, text=True)
         need(verify.stdout.strip().endswith("ok"), f"fwkit verify: {verify.stdout.strip()} {verify.stderr.strip()}")
         prefix, n = re.fullmatch(r"(.*?)(\d+)", live["version"]).groups()
@@ -86,11 +135,17 @@ def draft(what, path):
     else:
         stub = 0
         need(data[:4] == b"WP2A" and data[6] == 1, "not a loader package")
+        need(data[0x38] == LOADER_MODEL[model], f"loader model byte {data[0x38]}, not {model}'s")
         crc = int.from_bytes(data[0x30:0x34], "little")
         need(crc == zlib.crc32(data[0x40:]), "package body CRC")  # image + relocations
         need(crc != int.from_bytes(file_of(live, token)[0x30:0x34], "little"), "the live App Loader is this same build")
         version = f"{datetime.date.today()}-{sha7}"
+    notes = os.environ.get("FMC_NOTES") or notes_since(kind, tag_of(live, model), model)
+    need(notes, f"no release notes: no commits under {' '.join(PATHS[model][kind])} since {tag_of(live, model)}; "
+                "set FMC_NOTES")
+    print(f"release notes:\n{notes}", file=sys.stderr)
     rec = call("POST", RECORDS, token, {
+        "changelog": json.dumps(changelog(live, version, stub, notes), ensure_ascii=False),
         "name": f"{live['name']} (draft {sha7})", "summary": live["summary"],
         "description": os.environ.get("FMC_DESCRIPTION") or live["description"],
         "version": version, "device": live["device"], "author": live["author"], "source": SOURCE[kind],
@@ -100,24 +155,28 @@ def draft(what, path):
     print(rec["id"])
 
 
-def promote(draft_id, sha256, out):
+def promote(draft_id, sha256, out, model="wp2"):
     token = login()
     rec = call("GET", f"{RECORDS}/{draft_id}", token)
-    need(not rec["published"] and rec["kind"] in LIVE, f"{draft_id} is not a draft")
+    need(not rec["published"] and rec["kind"] in KIND.values(), f"{draft_id} is not a draft")
     data = file_of(rec, token)
     need(hashlib.sha256(data).hexdigest() == sha256, "the draft's image is not the one the draft job uploaded")
-    live = call("GET", f"{RECORDS}/{LIVE[rec['kind']]}", token)
+    live = call("GET", f"{RECORDS}/{live_id(model, rec['kind'])}", token)
     if rec["kind"] == "patched":
         need(rec["stub"] > live["stub"], f"draft stub {rec['stub']} is not above the live stub {live['stub']}")
-    name = "loader.wp2app" if rec["kind"] == "loader" else f"app_loader_stub{rec['stub']}.bin"
+    sfx = "" if model == "wp2" else f"-{model}"
+    name = f"loader{sfx}.wp2app" if rec["kind"] == "loader" else f"app_loader{sfx.replace('-', '_')}_stub{rec['stub']}.bin"
     call("PATCH", f"{RECORDS}/{live['id']}", token, {
         "version": rec["version"], "stub": rec["stub"], "description": rec["description"],
+        "changelog": json.dumps(rec.get("changelog") or live.get("changelog") or [], ensure_ascii=False),
         "tested": "hardware", "source": rec["source"]}, (name, data))
     call("DELETE", f"{RECORDS}/{draft_id}", token)
     Path(out).mkdir(parents=True, exist_ok=True)
     (Path(out) / name).write_bytes(data)
-    print(f"stub-v{rec['stub']}" if rec["kind"] == "patched" else f"loader-{rec['version']}")
+    (Path(out) / f"{rec['kind']}-notes.md").write_text(rec["description"])  # the GitHub release's text
+    print(tag_of(rec, model))
 
 
 if __name__ == "__main__":
-    {"draft": draft, "promote": promote}[sys.argv[1]](*sys.argv[2:])
+    {"draft": draft, "promote": promote,
+     "notes": lambda what, tag: print(notes_since(KIND[what], tag))}[sys.argv[1]](*sys.argv[2:])

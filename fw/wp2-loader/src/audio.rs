@@ -70,7 +70,7 @@ fn take_ring() -> bool {
 }
 
 // app thread (lv_submit). `p`..`p + len` checked against the app block here.
-pub fn request(cmd: AudioCmd) -> i32 {
+pub fn request(cmd: AudioCmd) -> i32 { #[cfg(feature = "wp3")] return -22; // not ported to the Watch 3 Pro
     match cmd {
         AudioCmd::Open { rate_khz } => {
             // no room for the ring: as a track that could not be made (STATE and WRITE answer -12)
@@ -164,7 +164,7 @@ fn drop_queued() {
 }
 
 // UI tick
-pub fn tick(running: bool, paused: bool) {
+pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
     let t = track();
     let khz = WANT_KHZ.load(Ordering::Acquire);
     let want = WANT_GEN.load(Ordering::Acquire);
@@ -221,7 +221,7 @@ fn feed(t: &Track) {
 }
 
 // UI thread, app thread aborted
-pub fn stop() {
+pub fn stop() { #[cfg(feature = "wp3")] return;
     WANT_KHZ.store(0, Ordering::Release);
     VOLUME.store(VOLUME_UNSET, Ordering::Relaxed);
     VOLUME_DIRTY.store(false, Ordering::Relaxed);
