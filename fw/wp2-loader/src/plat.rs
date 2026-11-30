@@ -276,7 +276,7 @@ mod wp3 {
     pub mod fs {
         use super::M;
         use wp2_core::port;
-        pub use wp2_core::port::{File, CREATE, READ, WRITE};
+        pub use wp2_core::port::{File, APPEND, CREATE, READ, WRITE};
 
         pub fn open(file: &mut File, path: &[u8], flags: u8) -> i32 {
             port::open(M, file, path, flags)

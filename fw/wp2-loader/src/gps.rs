@@ -33,6 +33,8 @@ fn stock_on() -> bool {
 
 // UI thread
 pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
+    // off on a pause too: a stock workout started from a popup sees mode 1 and only reads, and the app's end must not
+    // then write 0 under it
     let want = WANT.load(Ordering::Acquire) && running && !paused;
     let s = unsafe { (*addr_of_mut!(HOLD)).tick(millis(), want, stock_on()) };
     if s.start {
@@ -86,6 +88,15 @@ pub fn due() -> Option<Event> { #[cfg(feature = "wp3")] return None;
     }
     EMIT_AT.store(now, Ordering::Relaxed);
     Some(gps::event(&read()))
+}
+
+/// UI thread: the status bar's bars while the app holds the GPS (0 looking, 1-3), None when it doesn't.
+pub fn level() -> Option<u8> {
+    if !ON.load(Ordering::Acquire) {
+        return None;
+    }
+    let f = read();
+    Some(crate::status::bars(f[16], f[17]))
 }
 
 // UI thread, app thread aborted
