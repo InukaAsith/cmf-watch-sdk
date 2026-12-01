@@ -56,6 +56,23 @@ pub fn pulse(period: u16, duty_permille: u16) -> u16 {
     (u32::from(period) * u32::from(duty_permille.min(1000)) / 1000) as u16
 }
 
+// Watch 3 Pro: a haptic driver chip behind the stock call (strength, effect), not a PWM motor. motor(duty, freq)
+// keeps its rules (range, pause, the 2000 ms cap and lock); only what "on" means differs: the stock continuous
+// effect at a strength scaled from the duty. freq_hz is range-checked as on the Watch Pro 2 and otherwise unused.
+pub const HAPTIC_CONTINUOUS: u16 = 5;
+pub const HAPTIC_STRONG: u16 = 0x7F;
+
+// 1..=1000 permille -> 1..=0x7F (the stock "strong" level), never 0: strength 0 is the stock "stop"
+pub fn haptic_strength(duty_permille: u16) -> u16 {
+    let duty = u32::from(duty_permille.min(1000));
+    ((duty * u32::from(HAPTIC_STRONG) + 999) / 1000) as u16
+}
+
+// what the UI tick sends to the chip: Some(strength) when the wish differs from what was last sent
+pub fn haptic_step(want: u16, sent: u16) -> Option<u16> {
+    (want != sent).then_some(want)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +119,28 @@ mod tests {
         since.store(0, Ordering::Relaxed); // off
         mark_on(&since, 4000);
         assert_eq!(since.load(Ordering::Relaxed), 4001);
+    }
+
+    #[test]
+    fn haptic_strength_scale() {
+        assert_eq!(haptic_strength(0), 0);
+        assert_eq!(haptic_strength(1), 1); // any "on" reaches the chip as on
+        assert_eq!(haptic_strength(500), 64);
+        assert_eq!(haptic_strength(630), 81); // near the stock "standard" level 0x50
+        assert_eq!(haptic_strength(1000), HAPTIC_STRONG);
+        assert_eq!(haptic_strength(2000), HAPTIC_STRONG);
+        for d in 1..=1000 {
+            assert!((1..=HAPTIC_STRONG).contains(&haptic_strength(d)));
+            assert!(haptic_strength(d) >= haptic_strength(d - 1));
+        }
+    }
+
+    #[test]
+    fn haptic_step_sends_changes_only() {
+        assert_eq!(haptic_step(0, 0), None);
+        assert_eq!(haptic_step(0x7F, 0), Some(0x7F));
+        assert_eq!(haptic_step(0x7F, 0x7F), None); // a repeated motor() call does not restart the effect
+        assert_eq!(haptic_step(0x40, 0x7F), Some(0x40));
+        assert_eq!(haptic_step(0, 0x7F), Some(0));
     }
 }

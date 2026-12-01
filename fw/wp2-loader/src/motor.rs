@@ -22,14 +22,14 @@ fn set_clock(v: u32) {
     unsafe { (CMU_PWMCLK as *mut u32).write_volatile(v) }
 }
 
-pub fn reset() {
+pub fn reset() { #[cfg(feature = "wp3")] crate::plat::haptic::reset();
     PAUSED.store(false, Ordering::Release);
     LOCKED.store(false, Ordering::Release);
 }
 
 // App thread. No BASEPRI around the driver: pin_set_cycles logs through the Zephyr log subsystem before its own
 // BASEPRI section, not proven non-blocking. A UI-thread cut that preempts the write is caught by the re-check.
-pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV; // haptic chip: M3
+pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature = "wp3")] return crate::plat::haptic::motor(duty_permille, freq_hz);
     let (clk, period) = match decide(duty_permille, freq_hz, PAUSED.load(Ordering::Acquire), LOCKED.load(Ordering::Acquire)) {
         Err(e) => return e,
         Ok(None) => {
@@ -52,7 +52,7 @@ pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature
     rc.min(0)
 }
 
-pub fn off() { #[cfg(feature = "wp3")] return;
+pub fn off() { #[cfg(feature = "wp3")] return crate::plat::haptic::stop();
     stock!(driver(PIN_OFF), fn(u32, u32) -> i32)(PWM_DEVICE, CH);
     set_clock(STOCK_CLOCK);
     ON_SINCE.store(0, Ordering::Release);
@@ -60,7 +60,7 @@ pub fn off() { #[cfg(feature = "wp3")] return;
 
 // UI tick (20 ms): continuous run is capped at CAP_MS, then the motor stays locked; also catches a motor()
 // that raced the pause
-pub fn watchdog() { #[cfg(feature = "wp3")] return;
+pub fn watchdog() { #[cfg(feature = "wp3")] return crate::plat::haptic::tick();
     let since = ON_SINCE.load(Ordering::Acquire);
     if since == 0 {
         return;

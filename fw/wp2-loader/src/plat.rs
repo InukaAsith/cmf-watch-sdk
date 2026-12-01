@@ -213,7 +213,7 @@ mod wp3 {
         pub const ARC_VALUE: usize = M.arc_value as usize;
     }
 
-    /// What an ABI call with no Watch 3 Pro implementation yet returns (motor, GPS, heart rate, phone media, the
+    /// What an ABI call with no Watch 3 Pro implementation yet returns (GPS, heart rate, phone media, the
     /// music tile): -19 (ENODEV). Each is a milestone M3 item.
     pub const E_NODEV: i32 = -19;
     const E_IO: i32 = -5;
@@ -333,6 +333,89 @@ mod wp3 {
 
         pub fn sync_psram(block: *mut u8, len: u32) {
             wp2_core::port::sync_psram(M, block, len)
+        }
+    }
+    /// ABI `motor` on the haptic chip. The app thread only records the wish; the UI tick (20 ms, `tick`) is the one
+    /// caller of the stock vibrate function, as stock code calls it from the UI thread. On = the stock continuous
+    /// effect, off = strength 0. The Watch Pro 2 rules hold: range check, -3 while paused, the 2000 ms cap, then -4
+    /// until motor(0).
+    pub mod haptic {
+        use super::M;
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use wp2_core::pwm::{decide, haptic_step, haptic_strength, mark_on, over_cap, E_LOCKED, E_PAUSED, HAPTIC_CONTINUOUS};
+
+        const VIBRATE: u32 = super::req(M.stock_vibrate);
+        static WANT: AtomicU32 = AtomicU32::new(0);
+        static SENT: AtomicU32 = AtomicU32::new(0);
+        static LOCKED: AtomicBool = AtomicBool::new(false);
+        static ON_SINCE: AtomicU32 = AtomicU32::new(0);
+
+        fn paused() -> bool {
+            crate::motor::PAUSED.load(Ordering::Acquire)
+        }
+
+        pub fn reset() {
+            LOCKED.store(false, Ordering::Release);
+        }
+
+        pub fn motor(duty_permille: u16, freq_hz: u16) -> i32 {
+            match decide(duty_permille, freq_hz, paused(), LOCKED.load(Ordering::Acquire)) {
+                Err(e) => e,
+                Ok(None) => {
+                    off();
+                    LOCKED.store(false, Ordering::Release);
+                    0
+                }
+                Ok(Some(_)) => {
+                    mark_on(&ON_SINCE, crate::app::millis());
+                    WANT.store(haptic_strength(duty_permille).into(), Ordering::Release);
+                    // a cut (cap, pause) ran since the checks above: it cleared ON_SINCE, so without this the wish
+                    // just stored would run with no cap
+                    if ON_SINCE.load(Ordering::Acquire) == 0 || paused() || LOCKED.load(Ordering::Acquire) {
+                        off();
+                        return if LOCKED.load(Ordering::Acquire) { E_LOCKED } else { E_PAUSED };
+                    }
+                    0
+                }
+            }
+        }
+
+        /// The wish only; the chip follows on the next UI tick (or at once from `stop`, on the UI thread).
+        pub fn off() {
+            WANT.store(0, Ordering::Release);
+            ON_SINCE.store(0, Ordering::Release);
+        }
+
+        fn apply() {
+            let want = WANT.load(Ordering::Acquire) as u16;
+            if let Some(strength) = haptic_step(want, SENT.load(Ordering::Acquire) as u16) {
+                let effect = if strength == 0 { 0 } else { HAPTIC_CONTINUOUS };
+                stock!(VIBRATE, fn(u32, u32) -> i32)(strength.into(), effect.into());
+                SENT.store(strength.into(), Ordering::Release);
+            }
+        }
+
+        /// UI thread, every 20 ms: the cap, the pause cut, then the chip.
+        pub fn tick() {
+            let since = ON_SINCE.load(Ordering::Acquire);
+            if since == 0 {
+                // a wish with no start time has no cap (a motor() call that raced a cut): never let it run
+                WANT.store(0, Ordering::Release);
+            } else {
+                if over_cap(crate::app::millis(), since) {
+                    LOCKED.store(true, Ordering::Release);
+                    off();
+                } else if paused() {
+                    off();
+                }
+            }
+            apply();
+        }
+
+        /// UI thread (exit, force stop, crash, view delete): off now, not on the next tick.
+        pub fn stop() {
+            off();
+            apply();
         }
     }
 }
