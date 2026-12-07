@@ -1,5 +1,5 @@
 #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
-//! Notes and Reminders on the watch: the chats app (examples/chats) in notes mode. Notes and reminder lists are chats; lines are cards (kind 3/4: a reminder to do / done, a tap ticks it: t idx); typing adds a line or a reminder; the first row, + New note, starts one. Nothing is kept on the watch.
+//! Notes and Reminders on the watch: the chats app (examples/chats) in notes mode. Notes and reminder lists are chats; lines are cards (kind 3/4: a reminder to do / done, a tap ticks it: t idx); typing adds a line or a reminder; the first row, + New note, starts one. The notes made on the watch are its own, kept on it and written with no phone, and synced with the phone when it is there (own.rs); the phone's notes show while it answers.
 
 #[path = "../../pixview/src/rle.rs"]
 #[allow(dead_code)]
@@ -34,3 +34,7 @@ fn main() {}
 #[cfg(any(target_os = "none", wp2_sim))]
 #[path = "../../chats/src/ui.rs"]
 mod ui;
+
+#[cfg(test)]
+#[path = "../../chats/src/own.rs"]
+mod own;

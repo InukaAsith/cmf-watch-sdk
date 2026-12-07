@@ -116,6 +116,54 @@ class Notes:
         self.items[8] = dict(kind="rem", name="Dentist", due="Fri 15:30", lines=[[3, "Dentist"], [0, "Due Fri 15:30"]])
         self.next = 9
         self.tab = 0
+        # the watch's own notes (chats/src/own.rs), by uid; the ones it keeps (`j`; None: not said yet)
+        self.watch_has = None
+
+    def by_uid(self, uid):
+        return next((i for i, it in self.items.items() if it.get("watch") == uid), None)
+
+    def own(self, m):
+        """`w`, `z`, `j` from the watch → the answers."""
+        u = lambda b: int.from_bytes(b, "little")
+        if m[:1] == b"w" and len(m) >= 4:
+            uid, k, text = u(m[1:3]), m[3], m[4:].decode("utf-8", "replace")
+            i = self.by_uid(uid)
+            if k == 0:
+                if i is None:
+                    self.items[self.next] = dict(kind="note", name=text, lines=[], watch=uid)
+                    self.next += 1
+                else:
+                    self.items[i]["name"] = text
+            elif i is None:
+                return [b"x" + m[1:3]]
+            else:
+                lines = self.items[i]["lines"]
+                if not (k - 1 < len(lines) and lines[k - 1][1] == text):
+                    lines.append([0, text])
+            print("watch note", uid, k, text, flush=True)
+            return [b"a" + m[1:4]]
+        if m[:1] == b"z" and len(m) == 3:
+            i = self.by_uid(u(m[1:3]))
+            if i is not None:
+                del self.items[i]
+            print("watch deleted", u(m[1:3]), flush=True)
+            return [b"x" + m[1:3]]
+        if m[:1] == b"j" and len(m) % 2 == 1:
+            uids = [u(m[k:k + 2]) for k in range(1, len(m), 2)]
+            self.watch_has = set(uids)
+            out = []
+            for uid in uids:
+                i = self.by_uid(uid)
+                if i is None:
+                    out.append(b"x" + uid.to_bytes(2, "little"))
+                    continue
+                it, ub = self.items[i], uid.to_bytes(2, "little")
+                out.append(b"U" + ub + it["name"].encode()[:120])
+                out += [b"V" + ub + t.encode()[:120] for _, t in it["lines"]]
+                out.append(b"u" + ub)
+            print("watch keeps", uids, flush=True)
+            return out + ["list"]
+        return None
 
     def rows(self):
         # new note, notes newest first, then reminder lists
@@ -123,7 +171,7 @@ class Notes:
         new = [(self.NEW, "New note"), (self.NEW_LIST, "New to-do list"), (self.REMIND, "Reminder")][self.tab]
         out = [(new[0], new[1], NEW_ROW, "")]
         for i, it in reversed(self.items.items()):
-            if it["kind"] == "note" and self.tab == 0:
+            if it["kind"] == "note" and self.tab == 0 and ("watch" not in it or self.watch_has is not None and it["watch"] not in self.watch_has):
                 out.append((i, it["name"], 0, it["lines"][0][1] if it["lines"] else "No text yet"))
         for i, it in self.items.items():
             if it["kind"] == "list" and self.tab == 1:
@@ -214,7 +262,14 @@ class Inbox:
 
     async def handle(self, ch, m):
         box = self.box
-        if m == b"R":
+        own = box.own(m) if hasattr(box, "own") else None
+        if own is not None:
+            for r in own:
+                if r == "list":
+                    await self.send_list(ch)
+                else:
+                    await self.out(ch, r)
+        elif m == b"R":
             if hasattr(box, "tab"):
                 box.tab = 0
             await self.send_list(ch)

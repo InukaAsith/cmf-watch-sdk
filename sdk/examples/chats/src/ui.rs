@@ -5,7 +5,7 @@
 //! turns the selection, a tap on the middle types it, a tap on the rim types that letter). Taps are TOUCH_DOWN (its
 //! position is the reliable one). The button goes back (own_back), and leaves the app from the list.
 
-use crate::model::{Chat, Effect, Model, Msg, MAX_CHATS, MAX_MSGS, NEW_ROW, STATUS_ROW};
+use crate::model::{Chat, Effect, Model, Msg, MAX_CHATS, MAX_MSGS, NEW_ROW, ROWS, STATUS_ROW};
 use crate::rle::{self, Decoder};
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
 use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
@@ -30,184 +30,54 @@ cmf_wp2_app::app_icon!();
 
 static mut MODEL: Model = Model::new();
 
-// Notes: the list and the last notes opened, kept on the watch (one storage blob, STORE_MAX) and shown at once on
-// the next start, "Syncing..." until the phone answers. Kept as the phone's own messages, replayed through the model.
-const LIST_CAP: usize = 1300;
-const NOTE_CAP: usize = 900;
-const NOTES_KEPT: usize = 3;
-
-/// Messages, each after its length byte; what does not fit is left out (a long note keeps its first lines).
-struct Rec<const N: usize> {
-    b: [u8; N],
-    n: usize,
-    full: bool,
-}
-
-impl<const N: usize> Rec<N> {
-    const fn new() -> Self {
-        Rec { b: [0; N], n: 0, full: false }
-    }
-
-    fn clear(&mut self) {
-        self.n = 0;
-        self.full = false;
-    }
-
-    fn push(&mut self, m: &[u8]) {
-        if self.full || m.len() > 255 || self.n + 1 + m.len() > N {
-            self.full = true;
-            return;
-        }
-        self.b[self.n] = m.len() as u8;
-        self.b[self.n + 1..self.n + 1 + m.len()].copy_from_slice(m);
-        self.n += 1 + m.len();
-    }
-
-    fn set(&mut self, bytes: &[u8]) {
-        let n = bytes.len().min(N);
-        self.b[..n].copy_from_slice(&bytes[..n]);
-        self.n = n;
-        self.full = false;
-    }
-
-    fn each(&self, mut f: impl FnMut(&[u8])) {
-        let mut i = 0;
-        while i < self.n {
-            let len = self.b[i] as usize;
-            if i + 1 + len > self.n {
-                break;
-            }
-            f(&self.b[i + 1..i + 1 + len]);
-            i += 1 + len;
-        }
-    }
-
-    /// The first message (a note's `H id title`).
-    fn first(&self) -> &[u8] {
-        if self.n == 0 {
-            return &[];
-        }
-        let len = (self.b[0] as usize).min(self.n - 1);
-        &self.b[1..1 + len]
-    }
-}
-
-struct Kept {
-    list: Rec<LIST_CAP>,
-    notes: [Rec<NOTE_CAP>; NOTES_KEPT],
-    ids: [Option<u8>; NOTES_KEPT],
-    age: [u32; NOTES_KEPT],
-    clock: u32,
-    /// the slot the open note goes into
-    rec: Option<usize>,
-    dirty: bool,
-}
-
-static mut KEPT: Kept = Kept {
-    list: Rec::new(),
-    notes: [const { Rec::new() }; NOTES_KEPT],
-    ids: [None; NOTES_KEPT],
-    age: [0; NOTES_KEPT],
-    clock: 0,
-    rec: None,
-    dirty: false,
-};
+// Notes: the notes made on the watch (own.rs), kept in one storage blob and worked on with no phone; the phone's
+// rows as it sent them, which the list shows round them (Ui::merge).
+#[path = "own.rs"]
+#[allow(dead_code)]
+mod own;
+static mut OWN: own::Own = own::Own::new();
 static mut STORE: [u8; cmf_wp2_app::STORE_MAX] = [0; cmf_wp2_app::STORE_MAX];
+const NO_CHAT: Chat = Chat { id: 0, unread: 0, name: crate::model::Str::EMPTY, preview: crate::model::Str::EMPTY };
+static mut PHONE: ([Chat; MAX_CHATS], usize) = ([NO_CHAT; MAX_CHATS], 0);
+/// The list's ids of the watch's notes: OWN_ID + their place, newest first (the phone's ids stay under CLEAN_ID).
+const OWN_ID: u8 = 0xC0;
+/// The list's "Watch storage" row: clean it up.
+const CLEAN_ID: u8 = 0xBF;
+/// Notes' + New note, the phone's id for it too.
+const NEW_NOTE: u8 = 1;
 
-fn kept() -> &'static mut Kept {
+fn own() -> &'static mut own::Own {
     // SAFETY: one app thread
-    unsafe { &mut *core::ptr::addr_of_mut!(KEPT) }
+    unsafe { &mut *core::ptr::addr_of_mut!(OWN) }
 }
 
-impl Kept {
-    /// A message from the phone, recorded.
-    fn keep(&mut self, m: &[u8]) {
-        match m.first() {
-            Some(b'L') => {
-                self.list.clear();
-                self.list.push(m);
-            }
-            Some(b'C' | b'Q') => self.list.push(m),
-            Some(b'H') if m.len() >= 2 => {
-                let id = m[1];
-                let slot = (0..NOTES_KEPT).find(|&i| self.ids[i] == Some(id)).unwrap_or_else(|| {
-                    (0..NOTES_KEPT).min_by_key(|&i| if self.ids[i].is_none() { 0 } else { self.age[i] }).unwrap_or(0)
-                });
-                self.clock += 1;
-                self.ids[slot] = Some(id);
-                self.age[slot] = self.clock;
-                self.notes[slot].clear();
-                self.notes[slot].push(m);
-                self.rec = Some(slot);
-            }
-            Some(b'M' | b'A' | b'T') => {
-                if let Some(i) = self.rec {
-                    self.notes[i].push(m);
-                }
-            }
-            _ => return,
-        }
-        self.dirty = true;
-    }
+fn phone() -> &'static mut ([Chat; MAX_CHATS], usize) {
+    // SAFETY: one app thread
+    unsafe { &mut *core::ptr::addr_of_mut!(PHONE) }
+}
 
-    /// The kept note `id`, if its title is still the list's `name` (ids can change when the phone app restarts).
-    fn note(&self, id: u8, name: &str) -> Option<usize> {
-        (0..NOTES_KEPT).find(|&i| self.ids[i] == Some(id) && self.notes[i].first().get(2..) == Some(name.as_bytes()))
+/// The watch's notes, saved when changed.
+fn save_own(api: &Api) {
+    if !own().dirty {
+        return;
     }
+    // SAFETY: one app thread
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(STORE) };
+    // (none left: the blob goes)
+    let n = if own().empty() { 0 } else { own().save(out) };
+    own().dirty = false;
+    let _ = api.save(&out[..n]);
+}
 
-    /// `K 1`, the list (u16 length, records), then per slot its id (255: none), length and records.
-    fn save(&mut self, api: &Api) {
-        if !self.dirty {
-            return;
-        }
-        // SAFETY: one app thread
-        let out = unsafe { &mut *core::ptr::addr_of_mut!(STORE) };
-        let mut n = 0;
-        let mut put = |b: &[u8], n: &mut usize| {
-            out[*n..*n + b.len()].copy_from_slice(b);
-            *n += b.len();
-        };
-        put(&[b'K', 1], &mut n);
-        put(&(self.list.n as u16).to_le_bytes(), &mut n);
-        put(&self.list.b[..self.list.n], &mut n);
-        for i in 0..NOTES_KEPT {
-            put(&[self.ids[i].unwrap_or(255)], &mut n);
-            put(&(self.notes[i].n as u16).to_le_bytes(), &mut n);
-            put(&self.notes[i].b[..self.notes[i].n], &mut n);
-        }
-        let _ = api.save(&out[..n]);
-        self.dirty = false;
-    }
-
-    /// What the last run kept; whether there was a list.
-    fn load(&mut self, api: &Api) -> bool {
-        // SAFETY: one app thread
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(STORE) };
-        let n = api.load(buf);
-        if n < 4 || buf[0] != b'K' || buf[1] != 1 {
-            return false;
-        }
-        let d = &buf[..n as usize];
-        let mut at = 2;
-        let take = |at: &mut usize| -> Option<&[u8]> {
-            let len = u16::from_le_bytes([*d.get(*at)?, *d.get(*at + 1)?]) as usize;
-            let b = d.get(*at + 2..*at + 2 + len)?;
-            *at += 2 + len;
-            Some(b)
-        };
-        let Some(list) = take(&mut at) else { return false };
-        self.list.set(list);
-        for i in 0..NOTES_KEPT {
-            let Some(&id) = d.get(at) else { break };
-            at += 1;
-            let Some(b) = take(&mut at) else { break };
-            self.ids[i] = (id != 255).then_some(id);
-            self.age[i] = i as u32;
-            self.notes[i].set(b);
-        }
-        self.clock = NOTES_KEPT as u32;
-        self.list.n > 0
-    }
+/// A row of the phone's (`L`, `C`) onto its rows as it sent them.
+fn phone_row(m: &[u8]) -> Effect {
+    let (md, p) = (model(), phone());
+    md.chats[..p.1].copy_from_slice(&p.0[..p.1]);
+    md.n_chats = p.1;
+    let e = md.apply(m);
+    p.1 = md.n_chats.min(MAX_CHATS);
+    p.0[..p.1].copy_from_slice(&md.chats[..p.1]);
+    e
 }
 
 /// Draws through the Api; body text in Inter (cmf_wp2_ui::font), not the 8×8 font.
@@ -534,6 +404,9 @@ struct Ui {
     syncing: bool,
     /// Notes: the tab shown (notes, to-do lists, reminders)
     tab: u8,
+    /// Notes: the watch's own note open (its uid); the phone got what the watch kept this run
+    own_open: Option<u16>,
+    own_synced: bool,
     /// WhatsApp's voice notes: the one playing; the recording under way is one (not voice typing)
     voice: voice::Voice,
     note: bool,
@@ -605,6 +478,8 @@ fn main(api: &'static Api) -> i32 {
         asked_n: 0,
         syncing: false,
         tab: 0,
+        own_open: None,
+        own_synced: false,
         voice: voice::Voice::new(),
         note: false,
         sync_shown: 0,
@@ -616,12 +491,15 @@ fn main(api: &'static Api) -> i32 {
         head_at: 0,
         list_ask: api.now(),
     };
-    if crate::PLAIN && kept().load(api) {
-        // the last run's list at once, then the phone's
-        kept().list.each(|m| {
-            model().apply(m);
-        });
-        ui.syncing = true;
+    if crate::PLAIN {
+        // the watch's notes at once, with or without the phone (sent to it when it answers)
+        // SAFETY: one app thread
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(STORE) };
+        let n = api.load(buf);
+        if n > 0 {
+            own().load(&buf[..n as usize]);
+        }
+        ui.merge();
     }
     ui.draw();
     let _ = api.send(b"R");
@@ -772,7 +650,7 @@ fn main(api: &'static Api) -> i32 {
                     }
                     Screen::List => {
                         if crate::PLAIN {
-                            kept().save(api);
+                            save_own(api);
                         }
                         return 0;
                     }
@@ -801,7 +679,7 @@ fn main(api: &'static Api) -> i32 {
                     ui.voice_out(o);
                 }
                 if crate::PLAIN {
-                    kept().save(api);
+                    save_own(api);
                 }
                 loop {
                     match api.event(u32::MAX) {
@@ -878,10 +756,12 @@ fn main(api: &'static Api) -> i32 {
                 ui.pending = None;
                 let mut answer = false;
                 let (mut list, mut chat, mut head) = (false, false, false);
-                if ui.syncing {
-                    // the phone answered: its list replaces the kept one
-                    ui.syncing = false;
-                    list = true;
+                if crate::PLAIN && !ui.own_synced {
+                    // the phone is there: what it lacks of the watch's notes, and which the watch keeps
+                    ui.own_synced = true;
+                    own().sync(|m| {
+                        let _ = api.send(m);
+                    });
                 }
                 while let Some(m) = api.recv(&mut msg) {
                     if let Some(o) = ui.dict.message(m) {
@@ -895,7 +775,27 @@ fn main(api: &'static Api) -> i32 {
                         answer = true;
                     }
                     if crate::PLAIN {
-                        kept().keep(m);
+                        if let Some(uid) = own().message(m) {
+                            // the phone has it, has it as edited there, or deleted it
+                            if ui.own_open == Some(uid) && ui.screen == Screen::Chat {
+                                if own().items(uid) == 0 {
+                                    ui.own_open = None;
+                                    ui.go(Screen::List);
+                                } else if m[0] == b'u' {
+                                    ui.show_own(uid);
+                                    chat = true;
+                                }
+                            }
+                            ui.merge();
+                            list = true;
+                            continue;
+                        }
+                        if matches!(m.first(), Some(b'L' | b'C')) {
+                            phone_row(m);
+                            ui.merge();
+                            list = true;
+                            continue;
+                        }
                     }
                     if m.first() == Some(&b'H') {
                         ui.head_at = api.now();
@@ -968,6 +868,144 @@ impl Ui {
         let _ = self.api.send(b"R");
     }
 
+    /// Notes' list: the phone's rows, with the watch's notes after the + (under Notes) and a row to clean up storage.
+    fn merge(&mut self) {
+        if !crate::PLAIN {
+            return;
+        }
+        let (m, p, o) = (model(), phone(), own());
+        let mut n = 0;
+        let mut put = |c: Chat, n: &mut usize| {
+            if *n < ROWS {
+                m.chats[*n] = c;
+                *n += 1;
+            }
+        };
+        let notes = self.tab == 0 && m.picker.as_str().is_empty();
+        for c in p.0[..p.1].iter().filter(|c| c.unread == NEW_ROW) {
+            put(*c, &mut n);
+        }
+        if notes {
+            if !p.0[..p.1].iter().any(|c| c.unread == NEW_ROW && c.id == NEW_NOTE) {
+                let mut c = NO_CHAT;
+                (c.id, c.unread) = (NEW_NOTE, NEW_ROW);
+                c.name.set(b"New note");
+                put(c, &mut n);
+            }
+            let (uids, k) = o.uids();
+            for (i, &uid) in uids[..k].iter().enumerate() {
+                let mut c = NO_CHAT;
+                c.id = OWN_ID + i as u8;
+                c.name.set(o.item(uid, 0).filter(|t| !t.is_empty()).unwrap_or(b"Untitled"));
+                c.preview.set(if !o.synced(uid) {
+                    b"Not synced yet"
+                } else {
+                    o.item(uid, 1).unwrap_or(b"No text yet")
+                });
+                put(c, &mut n);
+            }
+        }
+        for c in p.0[..p.1].iter().filter(|c| c.unread != NEW_ROW) {
+            put(*c, &mut n);
+        }
+        if notes && o.count() > 0 {
+            let mut c = NO_CHAT;
+            c.id = CLEAN_ID;
+            c.name.set(b"Watch storage");
+            let mut t = [0u8; 40];
+            let mut k = 0;
+            for part in [cmf_wp2_ui::text::int(o.count() as i32, &mut [0; 11]).as_bytes(), if o.count() == 1 { b" note, " } else { b" notes, " },
+                         cmf_wp2_ui::text::int(((o.bytes() + 1023) / 1024) as i32, &mut [0; 11]).as_bytes(), b" KB \xC2\xB7 Clean up"] {
+                t[k..k + part.len()].copy_from_slice(part);
+                k += part.len();
+            }
+            c.preview.set(&t[..k]);
+            put(c, &mut n);
+        }
+        m.n_chats = n;
+    }
+
+    /// The watch's note behind list id `id`.
+    fn own_uid(&self, id: u8) -> Option<u16> {
+        let (uids, k) = own().uids();
+        id.checked_sub(OWN_ID).map(usize::from).filter(|&i| i < k).map(|i| uids[i])
+    }
+
+    /// The watch's note `uid` into the open chat.
+    fn show_own(&mut self, uid: u16) {
+        let o = own();
+        let (uids, k) = o.uids();
+        let Some(i) = uids[..k].iter().position(|&u| u == uid) else { return };
+        let mut b = [0u8; 3 + own::ITEM_MAX];
+        let t = o.item(uid, 0).unwrap_or(&[]);
+        b[..2].copy_from_slice(&[b'H', OWN_ID + i as u8]);
+        b[2..2 + t.len()].copy_from_slice(t);
+        model().apply(&b[..2 + t.len()]);
+        for j in 1..o.items(uid) {
+            let t = o.item(uid, j).unwrap_or(&[]);
+            b[..3].copy_from_slice(&[b'A', 0, 0]);
+            b[3..3 + t.len()].copy_from_slice(t);
+            model().apply(&b[..3 + t.len()]);
+        }
+        self.head_at = self.api.now();
+        self.own_open = Some(uid);
+    }
+
+    /// Typed into a note of the watch's: a new one's title, a line, or "• Delete note".
+    fn write_own(&mut self, id: u8, text: &[u8]) {
+        let api = self.api;
+        let send = |m: &[u8]| {
+            let _ = api.send(m);
+        };
+        let o = own();
+        let full = match self.own_open {
+            _ if text.starts_with("\u{2022} ".as_bytes()) && text != "\u{2022} Delete note".as_bytes() => false,
+            None if id == NEW_NOTE => match o.create(text) {
+                Some(uid) => {
+                    o.ask(uid, 0, send);
+                    self.show_own(uid);
+                    false
+                }
+                None => true,
+            },
+            Some(uid) if text == "\u{2022} Delete note".as_bytes() => {
+                o.delete(uid);
+                o.sync(|m| if m[0] == b'z' { send(m) });
+                self.own_open = None;
+                self.own_changed();
+                self.motor.play(haptic::DONE);
+                return self.go(Screen::List);
+            }
+            Some(uid) => match o.append(uid, text) {
+                Some(k) => {
+                    o.ask(uid, k, send);
+                    let mut b = [0u8; 3 + own::ITEM_MAX];
+                    let t = o.item(uid, k).unwrap_or(&[]);
+                    b[..3].copy_from_slice(&[b'A', 0, 0]);
+                    b[3..3 + t.len()].copy_from_slice(t);
+                    model().apply(&b[..3 + t.len()]);
+                    false
+                }
+                None => true,
+            },
+            None => false,
+        };
+        if full {
+            model().apply(b"A\0\0The watch's storage is full: clean it up on the list");
+            self.motor.play(haptic::DOUBLE);
+        } else {
+            self.motor.play(haptic::DONE);
+        }
+        self.own_changed();
+        self.go(Screen::Chat);
+    }
+
+    /// The watch's notes changed here: saved, the list again.
+    fn own_changed(&mut self) {
+        save_own(self.api);
+        self.merge();
+    }
+
     fn go(&mut self, to: Screen) {
         if crate::VOICE && to == Screen::List {
             self.voice.stop(self.api);
@@ -1036,9 +1074,9 @@ impl Ui {
     }
 
     /// The rows drawn as cards, in order: not the new-chat row (the + button), not the sync line (the bar).
-    fn vis(&self) -> ([usize; MAX_CHATS], usize) {
+    fn vis(&self) -> ([usize; ROWS], usize) {
         let m = model();
-        let mut v = [0; MAX_CHATS];
+        let mut v = [0; ROWS];
         let mut n = 0;
         for (i, c) in m.chats[..m.n_chats].iter().enumerate() {
             if c.unread != NEW_ROW && !is_sync(c) {
@@ -1853,6 +1891,9 @@ impl Ui {
         if n == 0 {
             return;
         }
+        if crate::PLAIN && self.tab == 0 && (id == NEW_NOTE || self.own_open.is_some()) {
+            return self.write_own(id, &text[..n]);
+        }
         let mut out = [0u8; MSG_MAX];
         out[0] = b's';
         out[1] = id;
@@ -2072,10 +2113,11 @@ impl Ui {
         Surface::rect(&mut s, 0, 0, 466, 466, 0);
         let m = model();
         let name = m.chats[..m.n_chats].iter().find(|c| c.id == id).map_or("", |c| c.name.as_str());
-        centre(&mut s, C, 110, "Delete?", SOFT);
-        let (t, _) = font::clip(name, 320);
+        let clean = crate::PLAIN && id == CLEAN_ID;
+        centre(&mut s, C, 110, if clean { "Clean up storage?" } else { "Delete?" }, SOFT);
+        let (t, _) = font::clip(if clean { "Synced notes leave the watch" } else { name }, 320);
         centre(&mut s, C, 160, t, W);
-        for (k, t) in ["Delete", "Cancel"].iter().enumerate() {
+        for (k, t) in [if clean { "Clean up" } else { "Delete" }, "Cancel"].iter().enumerate() {
             let y = 240 + k as i32 * 80;
             rrect(&mut s, C - 120, y, 240, 60, 30, if k == 0 { RED } else { KEYC }, BLACK);
             centre(&mut s, C, y + 18, t, W);
@@ -2084,9 +2126,27 @@ impl Ui {
 
     fn tap(&mut self, x: i32, y: i32) {
         if let Some(id) = self.doomed.take().filter(|_| crate::DELETE) {
-            if (x - C).abs() < 130 && (240..300).contains(&y) {
+            if (x - C).abs() < 130 && (240..300).contains(&y) && crate::PLAIN && (id == CLEAN_ID || self.own_uid(id).is_some()) {
+                // the watch's: cleaned up (the phone keeps them), or deleted (the phone told)
+                match self.own_uid(id) {
+                    Some(uid) => own().delete(uid),
+                    None => {
+                        own().clean();
+                    }
+                }
+                self.own_changed();
+                self.list_scroll = self.list_scroll.min(self.list_max());
+                self.motor.play(haptic::DONE);
+            } else if (x - C).abs() < 130 && (240..300).contains(&y) {
                 // `D id`: the phone deletes it and sends the list; gone here at once
                 let _ = self.api.send(&[b'D', id]);
+                if crate::PLAIN {
+                    let p = phone();
+                    if let Some(i) = p.0[..p.1].iter().position(|c| c.id == id) {
+                        p.0.copy_within(i + 1..p.1, i);
+                        p.1 -= 1;
+                    }
+                }
                 let m = model();
                 if let Some(i) = m.chats[..m.n_chats].iter().position(|c| c.id == id) {
                     m.chats.copy_within(i + 1..m.n_chats, i);
@@ -2107,6 +2167,11 @@ impl Ui {
                         self.motor.play(haptic::TICK);
                         let _ = self.api.send(&[b'f', self.tab]);
                         self.list_scroll = 0;
+                        if crate::PLAIN {
+                            // the watch's notes only under Notes; the phone's rows of the last tab till its come
+                            phone().1 = 0;
+                            self.merge();
+                        }
                         self.draw();
                     }
                     return;
@@ -2114,6 +2179,16 @@ impl Ui {
                 let (news, n) = self.news();
                 let hit = (0..n).find(|&k| (x - Self::new_x(k, n)).pow(2) + (y - NEW_Y).pow(2) <= 32 * 32);
                 if let Some(id) = hit.map(|k| news[k]) {
+                    if crate::PLAIN {
+                        self.own_open = None;
+                    }
+                    if crate::PLAIN && self.tab == 0 && id == NEW_NOTE {
+                        // a note of the watch's: no phone needed (what is typed first is its title)
+                        self.motor.play(haptic::TICK);
+                        model().apply(b"H\x01New note");
+                        self.head_at = self.api.now();
+                        return self.go(Screen::Chat);
+                    }
                     // + : a new chat (Gemini, Notes), whom to write to (WhatsApp, Mail: the phone's picker)
                     let _ = self.api.send(&[b'o', id]);
                     self.motor.play(haptic::TICK);
@@ -2139,20 +2214,25 @@ impl Ui {
                     return;
                 }
                 let id = m.chats[i].id;
+                if crate::PLAIN {
+                    self.own_open = None;
+                    if id == CLEAN_ID {
+                        self.motor.play(haptic::TICK);
+                        self.doomed = Some(id);
+                        return self.draw();
+                    }
+                    if let Some(uid) = self.own_uid(id) {
+                        // the watch's own: from storage
+                        self.show_own(uid);
+                        self.motor.play(haptic::TICK);
+                        return self.go(Screen::Chat);
+                    }
+                }
                 m.chats[i].unread = 0;
                 m.open = Some(id);
                 m.headed = false;
                 m.n_msgs = 0;
                 let _ = self.api.send(&[b'o', id]);
-                if crate::PLAIN && self.syncing {
-                    // the phone has not answered: the kept copy until it does
-                    let k = kept();
-                    if let Some(slot) = k.note(id, m.chats[i].name.as_str()) {
-                        k.notes[slot].each(|msg| {
-                            model().apply(msg);
-                        });
-                    }
-                }
                 self.motor.play(haptic::TICK);
                 self.go(Screen::Chat);
             }
@@ -2177,6 +2257,9 @@ impl Ui {
                                     self.voice.start(self.api, i as u8);
                                 }
                                 self.refresh();
+                                return;
+                            }
+                            if crate::PLAIN && self.own_open.is_some() {
                                 return;
                             }
                             let _ = self.api.send(&[b't', i as u8]);

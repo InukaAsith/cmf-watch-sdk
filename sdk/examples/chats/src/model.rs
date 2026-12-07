@@ -27,6 +27,8 @@ use crate::rle::HEADER;
 use cmf_wp2_ui::text::fit;
 
 pub const MAX_CHATS: usize = 12;
+/// The list's rows: the phone's, and Notes' own (its notes on the watch, and its storage row).
+pub const ROWS: usize = MAX_CHATS + if crate::PLAIN { 17 } else { 0 };
 pub const MAX_MSGS: usize = 12;
 pub const MAX_QUICK: usize = 6;
 /// `C`'s unread for a status row
@@ -113,7 +115,7 @@ pub enum Effect {
 }
 
 pub struct Model {
-    pub chats: [Chat; MAX_CHATS],
+    pub chats: [Chat; ROWS],
     pub n_chats: usize,
     pub open: Option<u8>,
     pub title: Str<24>,
@@ -159,7 +161,7 @@ const MSG: Msg = Msg { me: false, state: 0, kind: 0, text: Str::EMPTY, img: None
 impl Model {
     pub const fn new() -> Self {
         Model {
-            chats: [CHAT; MAX_CHATS],
+            chats: [CHAT; ROWS],
             n_chats: 0,
             open: None,
             title: Str::EMPTY,
@@ -594,6 +596,9 @@ mod tests {
 
     #[test]
     fn faces() {
+        if FACES == 0 {
+            return;
+        }
         let mut m = model();
         m.apply(&[b'C', 0, 9, 0, 1, b'A', 0]);
         assert!(m.face(9).is_none());
