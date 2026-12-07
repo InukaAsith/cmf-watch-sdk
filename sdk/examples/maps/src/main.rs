@@ -10,6 +10,8 @@ mod geo;
 #[allow(dead_code)]
 mod marks;
 #[allow(dead_code)]
+mod near;
+#[allow(dead_code)]
 mod pack;
 #[path = "../../atlas/src/scene.rs"]
 #[allow(dead_code)]

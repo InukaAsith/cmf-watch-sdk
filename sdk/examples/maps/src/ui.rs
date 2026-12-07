@@ -10,6 +10,7 @@
 
 use crate::geo::{self, dist, follow, p32, Frame, OnPath, ARRIVED, OFF};
 use crate::marks::{self, Marks};
+use crate::near::Near;
 use crate::pack::{cell_name, Pack};
 use crate::ram::{self, ram, ROUTE};
 use crate::render::{self, View, BG, ROUTE as BLUE};
@@ -193,6 +194,9 @@ struct Ui {
     /// the phone asked for the clean (it is told how it went)
     clean_for_phone: bool,
     dirty: bool,
+    /// the map round you in RAM (near.rs; None: read from NAND as drawn), and the view lacked a cell still loading
+    near: Option<Near>,
+    missing: bool,
 }
 
 fn k_of(z: usize) -> i32 {
@@ -330,6 +334,9 @@ impl Ui {
         let idx = unsafe { &mut *core::ptr::addr_of_mut!(IDX) };
         let n = self.api.file_read("idx", 0, idx);
         self.pack = if n > 0 { Pack::parse(&idx[..n as usize]) } else { None };
+        if let Some(nr) = self.near.as_mut() {
+            nr.clear();
+        }
         if let Some(p) = self.pack {
             self.frame = Some(p.frame);
             if self.me.is_none() {
@@ -372,6 +379,9 @@ impl Ui {
         }
         let _ = self.api.file_delete("idx");
         let _ = self.api.file_delete("n");
+        if let Some(nr) = self.near.as_mut() {
+            nr.clear();
+        }
     }
 
     fn save_marks(&self) {
@@ -410,6 +420,7 @@ impl Ui {
         let mut s = self.s;
         let v = self.view();
         Surface::rect(&mut s, 0, 0, 466, 466, BG.rgb565());
+        self.missing = false;
         match self.pack {
             Some(p) => self.draw_cells(&p, &v),
             None => self.grid(&v),
@@ -433,6 +444,11 @@ impl Ui {
         self.draw_top();
         self.draw_buttons();
         self.draw_zoom();
+        if self.missing {
+            // past the map kept round you: its cells there are on their way (near.rs)
+            rrect(&mut s, C - 92, 104, 184, 40, 20, CARD, BG);
+            font::centre(&mut s, C, 113, "Loading map\u{2026}", GREY);
+        }
     }
 
     /// The pack's cells round the view: the level for this zoom, a coarser one under it where it doesn't reach.
@@ -460,7 +476,24 @@ impl Ui {
                     let n = cell_name(li, c, r, &mut name);
                     let name = core::str::from_utf8(&name[..n]).unwrap_or("");
                     let api = self.api;
-                    scene().load(|buf| api.file_read(name, 0, buf).max(0) as usize);
+                    let read = |buf: &mut [u8]| api.file_read(name, 0, buf).max(0) as usize;
+                    match self.near.as_mut() {
+                        Some(nr) => {
+                            if let Some(b) = nr.cell(li, c, r) {
+                                scene().load(|buf| {
+                                    let k = b.len().min(buf.len());
+                                    buf[..k].copy_from_slice(&b[..k]);
+                                    k
+                                });
+                            } else if nr.want(p, li, c, r, v.at, v.k, &ZOOMS) {
+                                self.missing = true;
+                                continue;
+                            } else {
+                                scene().load(read);
+                            }
+                        }
+                        None => scene().load(read),
+                    }
                     if scene().total == 0 {
                         continue;
                     }
@@ -1524,6 +1557,9 @@ impl Ui {
 
     fn end_clean(&mut self, r: Cleaned) {
         self.pack = None;
+        if let Some(nr) = self.near.as_mut() {
+            nr.clear();
+        }
         *marks() = Marks::new();
         let _ = self.api.save(&[]);
         if matches!(self.guide, Guide::To(_, Some(_))) {
@@ -1644,6 +1680,8 @@ fn main(api: &'static Api) -> i32 {
         clean: None,
         clean_for_phone: false,
         dirty: true,
+        near: None,
+        missing: false,
     };
     {
         let b = unsafe { &mut *core::ptr::addr_of_mut!(SAVE) };
@@ -1657,6 +1695,8 @@ fn main(api: &'static Api) -> i32 {
     api.touch_moves(true);
     // whole frames to the panel: the map is cleared and drawn again each frame (it flickered while moving)
     let _ = api.whole_frames(true);
+    // RAM for the map round you: as much of 1 MiB as the watch spares
+    ui.near = [1024, 768, 512, 256].iter().find_map(|&kb| api.memory(kb * 1024)).and_then(Near::new);
     ui.load_pack();
     // the watch's own GPS while the app is open (the loader turns it off on every way out)
     ui.gps_on = api.gps(true) >= 0;
@@ -1665,7 +1705,14 @@ fn main(api: &'static Api) -> i32 {
     loop {
         // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
         api.swipe_back(ui.screen == Screen::Keys);
-        let e = api.event(if ui.clean.is_some() { 0 } else { ui.wait() });
+        let loading = ui.near.as_ref().is_some_and(|n| n.loading());
+        let e = api.event(if ui.clean.is_some() || loading { 0 } else { ui.wait() });
+        // the map round you, a few cells between frames; a redraw when the view was waiting for them
+        if let (Some(nr), Some(p)) = (ui.near.as_mut(), ui.pack) {
+            if loading && nr.step(api, &p, 25) && ui.missing {
+                ui.dirty = true;
+            }
+        }
         if ui.clean.is_some() {
             ui.clean_step();
             if ui.clean.is_some() && api.now() % 8 == 0 {
