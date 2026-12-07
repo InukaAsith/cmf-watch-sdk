@@ -59,6 +59,14 @@ class InstallFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((install.INFO, bytes([15])), s.calls)
         self.assertNotIn((install.INFO, bytes([8])), FakeSession(stub=6).calls)
 
+    async def test_big_loader_needs_stub_11(self):
+        big = package.pack(bytes(0x10004), name="loader", version=1, kind=package.KIND_LOADER)
+        old = FakeSession(stub=10)
+        with self.assertRaisesRegex(ValueError, "stub 10 takes up to 65536"):
+            await install.install(old, big)
+        self.assertNotIn(install.BEGIN, [c for c, _ in old.calls])
+        self.assertEqual(await install.install(FakeSession(stub=11), big), install.LOADER_SLOT)
+
     async def test_loader_goes_to_loader_slot(self):
         self.assertEqual(await install.install(FakeSession(), sample("l", package.KIND_LOADER)), 0xFF)
 

@@ -109,7 +109,10 @@ async def install(s, data: bytes, slot: int | None = None) -> int:
         raise ValueError("a loader package goes to slot L")
     if pkg.kind != package.KIND_LOADER and slot == LOADER_SLOT:
         raise ValueError("slot L takes only the loader package")
-    st = await stub(s) if pkg.kind == package.KIND_APP else None
+    st = await stub(s)
+    if pkg.kind == package.KIND_LOADER and len(pkg.image) > package.LOADER_SIZE_OLD and st.version < package.STUB_BIG_LOADER:
+        raise ValueError(f"the loader is {len(pkg.image)} bytes; stub {st.version} takes up to "
+                         f"{package.LOADER_SIZE_OLD}: install the firmware update (stub {package.STUB_BIG_LOADER}) first")
     if pkg.widget_icons and st.version < package.STUB_TRAILER:
         data = package.strip_trailer(data)  # an older stub refuses the extra bytes; it draws no icons anyway
     if pkg.kind == package.KIND_LOADER:

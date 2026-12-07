@@ -15,7 +15,9 @@ ABI_MINOR = 0
 KIND_APP = 0
 KIND_LOADER = 1
 APP_SIZE = 0x20000
-LOADER_SIZE = 0x10000
+LOADER_SIZE = 0x20000  # stub 11; wp2-core layout.rs
+LOADER_SIZE_OLD = 0x10000  # what stubs up to 10 take
+STUB_BIG_LOADER = 11
 NAME_BYTES = 23
 
 
