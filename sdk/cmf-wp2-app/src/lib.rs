@@ -355,6 +355,35 @@ impl Api {
         (self.lv_submit)(r.as_ptr(), r.len())
     }
 
+    /// A block of `size` bytes of the watch's RAM beyond the app's own 128 KiB (at most 1 MiB, 8-aligned, contents
+    /// unset), for data too big for the app block: Offline Maps keeps the map round you in it. One block an app:
+    /// asking again gives the old one back first (its slice must not be used after), `0` gives it back. The loader
+    /// frees it when the app ends. None when the watch could not spare it (it keeps 1.5 MiB for its own screens) or
+    /// on a loader before 2026-12-07.
+    pub fn memory(&self, size: usize) -> Option<&'static mut [u8]> {
+        if self.abi_minor < 2 || size > 1024 * 1024 {
+            return None;
+        }
+        #[cfg(not(wp2_sim))]
+        {
+            // lv_submit takes only buffers inside the app block: a static, not the stack
+            static mut REC: [u8; 8] = [0x1F, 4, 0, 0, 0, 0, 0, 0];
+            let rec = unsafe { &mut *core::ptr::addr_of_mut!(REC) };
+            rec[4..].copy_from_slice(&(size as u32).to_le_bytes());
+            let at = (self.lv_submit)(rec.as_ptr(), rec.len());
+            if at <= 0 || size == 0 {
+                return None;
+            }
+            Some(unsafe { core::slice::from_raw_parts_mut(at as usize as *mut u8, size) })
+        }
+        // the simulator: a host buffer (its addresses don't fit the loader's i32 answer)
+        #[cfg(wp2_sim)]
+        {
+            static mut SIM_MEM: [u8; 1024 * 1024] = [0; 1024 * 1024];
+            (size > 0).then(|| unsafe { &mut (&mut *core::ptr::addr_of_mut!(SIM_MEM))[..size] })
+        }
+    }
+
     /// Shows (`true`, as every app starts) or hides the loader's status bar (the time and GPS bars at the top of
     /// the panel) for a screen that needs the top, as a rotary keyboard's ring. `0`, or `-22` on a loader before
     /// 2026-11-28 (the bar stays).

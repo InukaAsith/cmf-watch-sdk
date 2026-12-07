@@ -22,6 +22,8 @@ mod lv;
 #[cfg(target_os = "none")]
 mod media;
 #[cfg(target_os = "none")]
+mod mem;
+#[cfg(target_os = "none")]
 mod music;
 mod menu;
 #[cfg(target_os = "none")]

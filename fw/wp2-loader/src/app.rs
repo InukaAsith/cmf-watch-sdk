@@ -130,6 +130,7 @@ pub fn stop_app() {
     // LVGL keeps no object, callback or font of the app once its block is gone
     crate::storage::stop();
     ui::frames_stop();
+    crate::mem::stop();
     lv::teardown();
     crate::menu::lv::clear_app_icons();
     let ram = stub_ram();

@@ -1023,7 +1023,13 @@ extern "C" fn lv_submit(buf: *const u8, len: usize) -> i32 {
     let _ = fs::create_dir_all(&dir);
     let name = |n: &[u8]| dir.join(String::from_utf8_lossy(n).into_owned());
     match cmd {
-        FileCmd::Read { name: n, skip } => match fs::read(name(n)) {
+        FileCmd::Read { name: n, skip } => match {
+            // a file read from its start: once a read, for apps that keep files in RAM (Offline Maps' cells)
+            if skip == 0 {
+                sim().lock().log("file_read", &[("name", V::S(&String::from_utf8_lossy(n)))]);
+            }
+            fs::read(name(n))
+        } {
             Ok(d) => {
                 let from = (skip as usize).min(d.len());
                 let k = (d.len() - from).min(rec.len());

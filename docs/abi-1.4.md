@@ -503,3 +503,26 @@ With it, the draw calls write the back buffer (it starts as a copy of the panel'
 the UI thread (`ui::COPY`) and waits, 60 ms at most, until the tick has copied those rows into the panel's buffer and
 invalidated them: LVGL only ever reads whole frames. A resume copies the whole back buffer. Off copies the last frame
 across and frees it; stopping the app frees it.
+
+## App memory (loader of 2026-12-07, no ABI bump)
+
+An app's block is 128 KiB, code and data together; some apps need more RAM than that for data they read from NAND
+or the phone (Offline Maps keeps the cells of the map round you, `sdk/examples/maps/src/near.rs`). The loader lends
+one block of the RES heap: `Api::memory(size) -> Option<&'static mut [u8]>`. A MEM record alone in an `lv_submit`
+batch:
+
+```text
+[0x1F, 4, 0, 0, size u32 LE]   size 1..=1 MiB: a block; 0: none
+```
+
+- Reply: the block's address (8-aligned, a positive `i32`: RAM is below `0x8000_0000`), contents unset; `-12` when
+  the heap could not spare it; `-22` (`Malformed`) on an older loader.
+- One block an app. Asking again frees the old block first (the old slice must not be used after), and `0` only
+  frees it. The loader frees it when the app ends, on every way out (`app::stop_app`).
+- The stock reboots when one of its own allocations does not fit (docs/recon.md, "JHeap never returns NULL"), so
+  a block must leave `MEM_SPARE` (1.5 MiB) of the heap free (`wp2_core::lvcmd::mem_ok`), on top of `heap::alloc`'s
+  free-list check. Emulator: with the loader, Offline Maps, its back buffer and a 1 MiB block, 3.55 MB of the
+  heap is free; closing the app gives back 1.61 MB (app block + back buffer + this block).
+- The block is not in the app block: records that name pixels (`BLIT`, `IMAGE_SRC`) still take only the app
+  block's. FILE reads land in the record as before; the app copies them on.
+- Simulator: a host buffer of the size asked (its addresses do not fit the `i32` reply).
