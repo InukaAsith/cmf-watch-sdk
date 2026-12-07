@@ -23,6 +23,7 @@
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
 use crate::proto::{CATEGORIES, Got, MODES, Model, PICKED, Place, Way};
 use crate::render::{self, View};
+use crate::keep::Keep;
 use crate::scene::{Ev, Scene};
 use crate::state::{Effect, Nav, instruction};
 use crate::view::{self, ZOOMS};
@@ -53,6 +54,20 @@ const GREY: u16 = rgb565(0x8A, 0x8A, 0x8A);
 const DIM: u16 = rgb565(0x3A, 0x3A, 0x3A);
 
 static mut SCENE: Scene = Scene::new();
+/// The scenes kept round the one in view (keep.rs), in the loader's MEM block after the scene's own buffer.
+static mut KEEP: Option<Keep> = None;
+
+fn keep() -> Option<&'static mut Keep> {
+    unsafe { (*core::ptr::addr_of_mut!(KEEP)).as_mut() }
+}
+
+/// A scene's kind by its half side: 0 close, 1 wide, 2 far.
+fn kind_of(r: i32) -> u8 {
+    if r > FAR_R { 2 } else { u8::from(r > WIDE_R) }
+}
+
+/// The map this still (ms since the finger lifted) before scenes round it are fetched ahead.
+const STILL_MS: u32 = 1500;
 
 fn scene() -> &'static mut Scene {
     unsafe { &mut *core::ptr::addr_of_mut!(SCENE) }
@@ -448,7 +463,26 @@ impl Ui {
     // --- asking the phone
 
     fn send(&self, m: &[u8]) {
+        // an ask of the watch's own: the phone drops a fetch ahead under way (keep.rs)
+        if matches!(m.first(), Some(b'H' | b'Q' | b'Z' | b'C' | b'F' | b'J' | b'D' | b'P' | b'g')) && m.len() != 9 {
+            if let Some(k) = keep() {
+                k.drop_fetch();
+            }
+        }
         let _ = self.api.send(m);
+    }
+
+    /// A kept scene of `kind` with `p` well inside (`half` from its edges): shown, nothing asked. True: it was.
+    fn from_keep(&mut self, p: (i32, i32), half: i32, kind: u8) -> bool {
+        let Some(k) = keep() else { return false };
+        let Some(i) = k.find(p, half, kind, kind_of) else { return false };
+        k.show(i, scene());
+        (self.asked, self.wide) = (Some(p), kind);
+        // its own id, wanted and whole: a scene still coming for an older ask is dropped, nothing is asked again
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        (scene().id, scene().want) = (self.next_id, self.next_id);
+        self.pic_tries = 0;
+        true
     }
 
     fn ask_map(&self, id: u8) {
@@ -488,14 +522,16 @@ impl Ui {
         if !sc.active || (self.asked == Some(p) && self.wide == wide) {
             return;
         }
+        let half = 233 * 256 / k.max(1);
         if wide != have {
-            self.wide = wide;
-            self.want_map(Some(p));
+            if !self.from_keep(p, half, wide) {
+                self.wide = wide;
+                self.want_map(Some(p));
+            }
             return;
         }
-        let half = 233 * 256 / k.max(1);
         let reach = sc.r - half;
-        if (p.0 - sc.centre.0).abs() > reach || (p.1 - sc.centre.1).abs() > reach {
+        if ((p.0 - sc.centre.0).abs() > reach || (p.1 - sc.centre.1).abs() > reach) && !self.from_keep(p, half, wide) {
             self.want_map(Some(p));
         }
     }
@@ -519,6 +555,19 @@ impl Ui {
         if self.me_down.is_some_and(|t| now.wrapping_sub(t) >= GPS_HOLD_MS) {
             self.me_down = None;
             self.toggle_gps();
+        }
+        // the map still on Home, its own scene in: the next scene round it fetched ahead
+        if self.screen == Screen::Home && self.hold.is_none() && now.wrapping_sub(self.lifted) >= STILL_MS {
+            let sc = scene();
+            if sc.want == 0 || (sc.done && sc.id == sc.want) {
+                if let Some(k) = keep() {
+                    let id = self.next_id.wrapping_add(1).max(1);
+                    if let Some(m) = k.next_fetch(sc, id, now, kind_of) {
+                        self.next_id = id;
+                        self.send(&m);
+                    }
+                }
+            }
         }
         let sc = scene();
         if sc.want != 0
@@ -550,6 +599,8 @@ impl Ui {
             self.rep.wait(now),
             self.nav_due.then(|| left(self.drawn_at.wrapping_add(FRAME_MS))),
             (self.screen == Screen::Nav).then(|| nav().quiet_wait(now)).flatten(),
+            // Home with scenes kept: looked at again for a fetch ahead
+            (self.screen == Screen::Home && keep().is_some()).then(|| left(self.lifted.wrapping_add(STILL_MS)).max(1000)),
         ]
         .into_iter()
         .flatten()
@@ -633,7 +684,10 @@ impl Ui {
         } else {
             let mut s = self.s;
             Surface::rect(&mut s, 0, 0, 466, 466, render::BG.rgb565());
-            if self.busy.is_none() && model().n_error == 0 {
+            if keep().is_none() && !scene().has_buf() {
+                font::centre(&mut s, C, 222, "Maps needs the App Loader", GREY);
+                font::centre(&mut s, C, 250, "of 2026-12-07 or later", GREY);
+            } else if self.busy.is_none() && model().n_error == 0 {
                 font::centre(&mut s, C, 222, "Loading map\u{2026}", GREY);
             }
         }
@@ -2395,10 +2449,19 @@ impl Ui {
                 self.me_changed(was);
                 continue;
             }
+            if matches!(m.first(), Some(b'S' | b'd')) && keep().is_some_and(|k| k.message(m)) {
+                continue;
+            }
             if matches!(m.first(), Some(b'S' | b'd')) && !(m[0] == b'S' && m.len() != 14) {
                 match scene().message(m) {
                     Ev::Begin => {
                         self.pic_at = self.api.now();
+                        // round us again, a search's map, a route's: a new frame, nothing kept is in it
+                        if matches!(self.asked, None | Some(ROUTE_SCENE | FOCUS_SCENE)) {
+                            if let Some(k) = keep() {
+                                k.clear();
+                            }
+                        }
                         if self.asked.is_none() {
                             self.at = None;
                         } else if self.asked == Some(FOCUS_SCENE) && scene().id == scene().want {
@@ -2415,7 +2478,12 @@ impl Ui {
                             redraw = true;
                         }
                     }
-                    Ev::Done => redraw |= has_map(self.screen),
+                    Ev::Done => {
+                        if let Some(k) = keep() {
+                            k.store(scene(), kind_of);
+                        }
+                        redraw |= has_map(self.screen);
+                    }
                     Ev::None => {}
                 }
                 continue;
@@ -2606,6 +2674,12 @@ fn main(api: &'static Api) -> i32 {
     api.touch_moves(true);
     // whole frames to the panel: the map is cleared and drawn again each frame (it flickered while moving)
     let _ = api.whole_frames(true);
+    // the scene's buffer and the scenes kept round it, in RAM from the loader (as much of 1 MiB as it spares)
+    if let Some(mem) = [1024, 512, 256, 64].iter().find_map(|&kb| api.memory(kb * 1024)) {
+        let (buf, rest) = mem.split_at_mut(crate::SCENE_CAP);
+        scene().set_buf(buf);
+        unsafe { *core::ptr::addr_of_mut!(KEEP) = Keep::new(rest) };
+    }
     ui.draw();
     ui.send(b"R");
     // the map is asked for with the hello too: a phone that is awake answers both

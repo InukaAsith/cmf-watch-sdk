@@ -80,6 +80,7 @@ const ROWS: usize = 6;
 const PER_MSG: usize = 30;
 
 static mut SCENE: Scene = Scene::new();
+static mut SCENE_BUF: [u8; crate::SCENE_CAP] = [0; crate::SCENE_CAP];
 static mut IDX: [u8; 64] = [0; 64];
 static mut CHUNK: [u8; FILE_CHUNK] = [0; FILE_CHUNK];
 static mut SAVE: [u8; marks::BYTES] = [0; marks::BYTES];
@@ -1628,6 +1629,7 @@ impl Ui {
 
 fn main(api: &'static Api) -> i32 {
     ram::init();
+    scene().set_buf(unsafe { &mut *core::ptr::addr_of_mut!(SCENE_BUF) });
     let mut ui = Ui {
         api,
         s: api,

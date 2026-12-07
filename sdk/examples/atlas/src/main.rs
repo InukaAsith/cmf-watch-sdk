@@ -27,6 +27,8 @@ const ACCENT: cmf_wp2_ui::color::Rgb = cmf_wp2_ui::color::Rgb(0x42, 0x85, 0xF4);
 #[cfg(any(target_os = "none", wp2_sim))]
 mod ui;
 #[cfg(any(target_os = "none", wp2_sim))]
+mod keep;
+#[cfg(any(target_os = "none", wp2_sim))]
 mod ram;
 #[cfg(any(target_os = "none", wp2_sim))]
 #[path = "../../nav/src/view.rs"]

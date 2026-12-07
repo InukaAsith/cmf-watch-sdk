@@ -234,7 +234,8 @@ pub struct Scene {
     pub centre: (i32, i32),
     pub r: i32,
     got: [u8; SEQS.div_ceil(8)],
-    data: [u8; CAP],
+    /// CAP bytes the app hands over (`set_buf`): a static of its own, or RAM from the loader (Maps: Api::memory)
+    buf: *mut u8,
     /// the bytes from 0 that have all come
     pub avail: usize,
     /// names seen in `data[..scanned]`: their offsets (the length byte) in `data`
@@ -256,7 +257,7 @@ impl Scene {
             centre: (0, 0),
             r: 0,
             got: [0; SEQS.div_ceil(8)],
-            data: [0; CAP],
+            buf: core::ptr::null_mut(),
             avail: 0,
             names: [0; MAX_NAMES],
             n_names: 0,
@@ -265,6 +266,30 @@ impl Scene {
             done: false,
             want: 0,
         }
+    }
+
+    /// The buffer the scene lives in, at least CAP bytes; till then nothing is taken.
+    pub fn set_buf(&mut self, b: &'static mut [u8]) {
+        assert!(b.len() >= CAP);
+        self.buf = b.as_mut_ptr();
+        self.clear();
+    }
+
+    pub fn has_buf(&self) -> bool {
+        !self.buf.is_null()
+    }
+
+    fn data(&self) -> &[u8] {
+        if self.buf.is_null() { &[] } else { unsafe { core::slice::from_raw_parts(self.buf, CAP) } }
+    }
+
+    fn data_mut(&mut self) -> &mut [u8] {
+        if self.buf.is_null() { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(self.buf, CAP) } }
+    }
+
+    /// The bytes that have all come.
+    pub fn bytes(&self) -> &[u8] {
+        &self.data()[..self.avail.min(self.data().len())]
     }
 
     pub fn clear(&mut self) {
@@ -281,7 +306,7 @@ impl Scene {
     #[allow(dead_code)]
     pub fn load(&mut self, fill: impl FnOnce(&mut [u8]) -> usize) {
         self.clear();
-        let n = fill(&mut self.data).min(CAP);
+        let n = fill(self.data_mut()).min(CAP);
         (self.total, self.avail, self.active, self.done) = (n, n, true, true);
         self.scan();
     }
@@ -305,6 +330,9 @@ impl Scene {
                 if m[1] != self.want {
                     return Ev::None;
                 }
+                if self.buf.is_null() {
+                    return Ev::None;
+                }
                 self.clear();
                 self.id = m[1];
                 self.total = usize::from(u16::from_le_bytes([m[2], m[3]])).min(CAP);
@@ -322,7 +350,7 @@ impl Scene {
                     return Ev::None;
                 }
                 let n = (m.len() - 4).min(self.total - at);
-                self.data[at..at + n].copy_from_slice(&m[4..4 + n]);
+                self.data_mut()[at..at + n].copy_from_slice(&m[4..4 + n]);
                 self.got[seq / 8] |= 1 << (seq % 8);
                 let before = self.avail;
                 while self.avail < self.total && self.has(self.avail / CHUNK) {
@@ -346,9 +374,14 @@ impl Scene {
 
     /// The names in what has come, so lines can find theirs.
     fn scan(&mut self) {
+        if self.buf.is_null() {
+            return;
+        }
         let mut at = self.scanned;
+        // (the buffer is the app's, not borrowed from self: names are noted while it is read)
+        let data = unsafe { core::slice::from_raw_parts(self.buf, CAP) };
         let mut recs = Recs {
-            b: &self.data[at..self.avail],
+            b: &data[at..self.avail],
         };
         loop {
             let before = recs.b.len();
@@ -369,14 +402,14 @@ impl Scene {
 
     pub fn recs(&self) -> Recs<'_> {
         Recs {
-            b: &self.data[..if self.active { self.scanned } else { 0 }],
+            b: &self.data()[..if self.active { self.scanned } else { 0 }],
         }
     }
 
     pub fn name(&self, i: u8) -> Option<&str> {
         let off = usize::from(*self.names[..self.n_names].get(usize::from(i))?);
-        let n = usize::from(self.data[off]);
-        Some(text(&self.data[off + 1..off + 1 + n]))
+        let n = usize::from(self.data()[off]);
+        Some(text(&self.data()[off + 1..off + 1 + n]))
     }
 }
 
@@ -446,6 +479,7 @@ mod tests {
     #[test]
     fn records_and_points() {
         let mut s = Box::new(Scene::new());
+        s.set_buf(Box::leak(std::vec![0u8; CAP].into_boxed_slice()));
         let b = blob();
         assert_eq!(feed(&mut s, &b, &[0]), [Ev::Begin, Ev::Done]);
         assert_eq!((s.me, s.r), ((7, -3), 1500));
@@ -494,6 +528,7 @@ mod tests {
         }
         let n = b.len().div_ceil(CHUNK);
         let mut s = Box::new(Scene::new());
+        s.set_buf(Box::leak(std::vec![0u8; CAP].into_boxed_slice()));
         let mut order: Vec<usize> = (0..n).rev().collect();
         order.insert(3, n - 1);
         let evs = feed(&mut s, &b, &order);
@@ -509,6 +544,7 @@ mod tests {
         assert_eq!(s.recs().count(), 60);
         // in order: each chunk makes more whole, the records drawn so far are whole ones
         let mut s = Box::new(Scene::new());
+        s.set_buf(Box::leak(std::vec![0u8; CAP].into_boxed_slice()));
         let evs = feed(&mut s, &b, &(0..n).collect::<Vec<_>>());
         assert!(evs[1..n].iter().all(|e| *e == Ev::More));
         assert_eq!(*evs.last().unwrap(), Ev::Done);
@@ -517,6 +553,7 @@ mod tests {
     #[test]
     fn other_ids_dropped() {
         let mut s = Box::new(Scene::new());
+        s.set_buf(Box::leak(std::vec![0u8; CAP].into_boxed_slice()));
         s.want = 9;
         assert_eq!(
             s.message(&[b'S', 5, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),

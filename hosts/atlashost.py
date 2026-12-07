@@ -97,6 +97,13 @@ class Host:
         op = m[:1]
         if op == b"R":
             await self.ch.send(b"A")
+        elif op == b"H" and len(m) == 9 and m[8] == 1:
+            # a scene the watch keeps ahead of a move (atlas keep.rs): sent on its own, `last` left as it was
+            x, y = struct.unpack("<hh", m[3:7])
+            self.log(f"fetch ahead round {x} {y}")
+            last = self.last
+            await self.scene(m[1], (x, y), me=(x, y))
+            self.last = last
         elif op == b"H" and len(m) in (7, 8):
             here = m[2] == 1
             x, y = struct.unpack("<hh", m[3:7])
