@@ -320,6 +320,11 @@ mod wp3 {
         pub unsafe fn free(ty: u32, p: *mut u8) {
             unsafe { wp2_core::port::free(M, ty, p) }
         }
+
+        /// The heap's free bytes now (JHeap `heap_free`).
+        pub fn free_bytes() -> u32 {
+            unsafe { ((M.heap + M.heap_free) as *const u32).read_volatile() }
+        }
     }
 
     pub mod load {

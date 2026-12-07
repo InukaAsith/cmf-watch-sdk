@@ -67,6 +67,11 @@ mod target {
         f(ty, align, size, b"wp2\0".as_ptr())
     }
 
+    /// The heap's free bytes now (JHeap `+8`).
+    pub fn free_bytes() -> u32 {
+        unsafe { ((HEAP + 8) as *const u32).read_volatile() }
+    }
+
     pub unsafe fn free(ty: u32, p: *mut u8) {
         if p.is_null() {
             return;
@@ -77,7 +82,7 @@ mod target {
 }
 
 #[cfg(target_os = "none")]
-pub use target::{alloc, free};
+pub use target::{alloc, free, free_bytes};
 
 #[cfg(test)]
 mod tests {

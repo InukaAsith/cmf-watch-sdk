@@ -618,6 +618,58 @@ pub fn sensor(buf: &[u8]) -> Option<(u8, bool)> {
     }
 }
 
+/// STATUS record (op 0x1C, handle 0, payload `[on]`), alone in a batch: the loader's status bar (time, GPS bars)
+/// shown (1, as every app starts) or hidden (0) for a screen that needs the top of the panel (a rotary keyboard).
+/// On an older loader op 0x1C is `Malformed` (-22).
+pub fn status_bar(buf: &[u8]) -> Option<bool> {
+    match *buf {
+        [0x1C, 1, 0, 0, on @ (0 | 1)] => Some(on == 1),
+        _ => None,
+    }
+}
+
+/// MOVES record (op 0x1D, handle 0, payload `[on]`), alone in a batch: TOUCH_MOVE events while a finger is down (1)
+/// or not (0, as every app starts). On an older loader op 0x1D is `Malformed` (-22).
+pub fn touch_moves(buf: &[u8]) -> Option<bool> {
+    match *buf {
+        [0x1D, 1, 0, 0, on @ (0 | 1)] => Some(on == 1),
+        _ => None,
+    }
+}
+
+/// FRAMES record (op 0x1E, handle 0, payload `[on]`), alone in a batch: the app draws into a back buffer the UI
+/// thread copies to the panel's at each present (1), or straight into the panel's (0, as every app starts). On an
+/// older loader op 0x1E is `Malformed` (-22).
+pub fn frames(buf: &[u8]) -> Option<bool> {
+    match *buf {
+        [0x1E, 1, 0, 0, on @ (0 | 1)] => Some(on == 1),
+        _ => None,
+    }
+}
+
+/// MEM record (op 0x1F, handle 0, payload `size: u32` LE), alone in a batch (docs/abi-1.4.md, "App memory"): a block
+/// of RAM for the app from the RES heap, at most [`MEM_MAX`] bytes, 8-aligned, its contents unset → its address (a
+/// positive i32), or `E_NOMEM` (-12) when the heap could not spare it. One block an app: asking again gives the old
+/// one back first; size 0 only gives it back. The loader frees it when the app ends. On an older loader op 0x1F is
+/// `Malformed` (-22).
+pub fn mem(buf: &[u8]) -> Option<u32> {
+    match *buf {
+        [0x1F, 4, 0, 0, a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+/// The most one app's MEM block takes.
+pub const MEM_MAX: u32 = 1024 * 1024;
+/// RES heap bytes a MEM block must leave free: the stock reboots when one of its own allocations does not fit
+/// (docs/recon.md, "JHeap never returns NULL"), and its faces, popups and the menu's icons come from the same heap.
+pub const MEM_SPARE: u32 = 1536 * 1024;
+
+/// Whether a MEM block of `size` may come from a heap with `free` bytes free.
+pub fn mem_ok(size: u32, free: u32) -> bool {
+    (1..=MEM_MAX).contains(&size) && free.checked_sub(size).is_some_and(|left| left >= MEM_SPARE)
+}
+
 /// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
 /// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `skip: u32` LE → bytes
 /// read, which land in the record itself from its first byte (as many as the record is long); 2 write (replaces), 3 append, rest = the data → bytes written;
@@ -939,6 +991,27 @@ mod tests {
         assert_eq!(blit(&[0x1B, 12, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 32, 0]), None, "w 0");
         assert_eq!(blit(&[0x1B, 12, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 64, 0]), None, "short");
         assert_eq!(blit(&[0x1B, 12, 0, 0, 1, 0, 0x10, 0, 0, 0, 0, 0, 64, 0, 32, 0]), None, "odd ptr");
+        assert_eq!(status_bar(&[0x1C, 1, 0, 0, 0]), Some(false));
+        assert_eq!(status_bar(&[0x1C, 1, 0, 0, 1]), Some(true));
+        assert_eq!(status_bar(&[0x1C, 1, 0, 0, 2]), None);
+        assert_eq!(status_bar(&[0x1C, 2, 0, 0, 1, 0]), None);
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 1]), Some(true));
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 0]), Some(false));
+        assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 3]), None);
+        assert_eq!(touch_moves(&[0x1C, 1, 0, 0, 1]), None);
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 1]), Some(true));
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 0]), Some(false));
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 2]), None);
+        assert_eq!(frames(&[0x1D, 1, 0, 0, 1]), None);
+        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 4, 0]), Some(256 * 1024));
+        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 0, 0]), Some(0));
+        assert_eq!(mem(&[0x1F, 3, 0, 0, 0, 0, 4]), None);
+        assert_eq!(mem(&[0x1E, 4, 0, 0, 0, 0, 4, 0]), None);
+        assert!(mem_ok(512 * 1024, 4 << 20));
+        assert!(!mem_ok(0, 4 << 20), "0 frees, it allocates nothing");
+        assert!(!mem_ok(MEM_MAX + 1, 8 << 20));
+        assert!(!mem_ok(512 * 1024, MEM_SPARE + 511 * 1024), "the stock's spare kept");
+        assert!(!mem_ok(512 * 1024, 100), "no wrap");
         let mut longer = good.to_vec();
         longer.extend_from_slice(&[0x13, 2, 0, 0, 1, 1]);
         assert_eq!(blit(&longer), None, "alone in its batch");

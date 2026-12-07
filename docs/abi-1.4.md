@@ -530,3 +530,76 @@ The loader draws a top line over every app, as the stock workouts do: the time (
 clock) and, while the app holds the GPS, its strength in three bars. LVGL objects over the app's image or LVGL root
 (`fw/wp2-loader/src/status.rs`): the app's pixels are never touched and touches go through. It sits centred at
 y = 4, about 72 px wide; apps keep their titles clear of it. Refreshed every 500 ms.
+
+## Hiding the status bar (next loader, no ABI bump)
+
+A screen that needs the top of the panel (the rotary keyboard's top letter sits under the clock) hides the bar and
+shows it again: `Api::status_bar(on: bool) -> i32`, `0`, or `-22` on an older loader (op 0x1C unknown there:
+`Malformed`). A STATUS record alone in an `lv_submit` batch, like SENSOR:
+
+```text
+[0x1C, 1, 0, 0, on u8]   on: 0 hidden, 1 shown
+```
+
+The call only records the wish (`status::SHOWN`); the UI thread hides or shows the label and the bars on its next
+tick, so a canvas app needs no LVGL. Every launch starts with the bar shown (`app::launch`).
+
+## Touch moves (next loader, no ABI bump)
+
+TOUCH_DOWN and TOUCH_UP alone make a drag a jump at the lift. An app that drags something under the finger (a map)
+asks for the points between: `Api::touch_moves(on: bool) -> i32`, `0`, or `-22` on an older loader (op 0x1D unknown
+there: `Malformed`). A MOVES record alone in an `lv_submit` batch:
+
+```text
+[0x1D, 1, 0, 0, on u8]   on: 0 off (every launch), 1 TOUCH_MOVE while a finger is down
+```
+
+The loader takes LVGL's PRESSING on the image and the root: a new point is kept (`app::MOVE_AT`) and one
+`TOUCH_MOVE` (kind 12) is queued unless one already waits; `next_event` fills in the latest point when the app reads
+it. So a frame that takes long skips the points between instead of lagging behind the finger, and the 16-slot queue
+always has room for the TOUCH_UP. TOUCH_DOWN and TOUCH_UP set the point too, so a move never reports a stale one.
+
+## The back swipe off (SDK only)
+
+`BUTTON`'s `x` tells the crown press (0) from the right swipe (`FROM_SWIPE`, 1). An app that owns back can call
+`Api::swipe_back(false)`: `Api::event` then drops the swipe's BUTTON, and only the crown press is back. The loader
+still sees the swipe's BUTTON read (CONSUMED), so a hung app is still stopped by it (`escape_due`).
+
+## Whole frames (next loader, no ABI bump)
+
+The panel's framebuffer is the image LVGL draws from on the UI thread, while the app thread draws into it: a screen
+cleared and drawn again (a map moving under the finger) showed half drawn whenever LVGL read it mid-frame. An app
+can ask for a back buffer: `Api::whole_frames(on: bool) -> i32`, `0`, `-12` when the UI heap has no second 434 KB
+(the app draws as before), `-22` on an older loader. A FRAMES record alone in an `lv_submit` batch:
+
+```text
+[0x1E, 1, 0, 0, on u8]   on: 0 off (every launch), 1 back buffer
+```
+
+With it, the draw calls write the back buffer (it starts as a copy of the panel's). `present()` hands its dirty box to
+the UI thread (`ui::COPY`) and waits, 60 ms at most, until the tick has copied those rows into the panel's buffer and
+invalidated them: LVGL only ever reads whole frames. A resume copies the whole back buffer. Off copies the last frame
+across and frees it; stopping the app frees it.
+
+## App memory (next loader, no ABI bump)
+
+An app's block is 128 KiB, code and data together; some apps need more RAM than that for data they read from NAND
+or the phone (an offline map app keeps the cells of the map round you). The loader lends
+one block of the RES heap: `Api::memory(size) -> Option<&'static mut [u8]>`. A MEM record alone in an `lv_submit`
+batch:
+
+```text
+[0x1F, 4, 0, 0, size u32 LE]   size 1..=1 MiB: a block; 0: none
+```
+
+- Reply: the block's address (8-aligned, a positive `i32`: RAM is below `0x8000_0000`), contents unset; `-12` when
+  the heap could not spare it; `-22` (`Malformed`) on an older loader.
+- One block an app. Asking again frees the old block first (the old slice must not be used after), and `0` only
+  frees it. The loader frees it when the app ends, on every way out (`app::stop_app`).
+- The stock reboots when one of its own allocations does not fit (docs/recon.md, "JHeap never returns NULL"), so
+  a block must leave `MEM_SPARE` (1.5 MiB) of the heap free (`wp2_core::lvcmd::mem_ok`), on top of `heap::alloc`'s
+  free-list check. Emulator: with the loader, a map app, its back buffer and a 1 MiB block, 3.55 MB of the heap is
+  free; closing the app gives back 1.61 MB (app block + back buffer + this block).
+- The block is not in the app block: records that name pixels (`BLIT`, `IMAGE_SRC`) still take only the app
+  block's. FILE reads land in the record as before; the app copies them on.
+- Simulator: a host buffer of the size asked (its addresses do not fit the `i32` reply).

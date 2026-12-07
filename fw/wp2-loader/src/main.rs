@@ -22,6 +22,8 @@ mod lv;
 #[cfg(target_os = "none")]
 mod media;
 #[cfg(target_os = "none")]
+mod mem;
+#[cfg(target_os = "none")]
 mod music;
 mod menu;
 #[cfg(target_os = "none")]
@@ -43,7 +45,7 @@ mod view {
     use core::ffi::c_void;
     use core::ptr::addr_of_mut;
     use core::sync::atomic::Ordering;
-    use crate::plat::map_key; use wp2_core::events::{escape_due, Event, BUTTON, CROWN, TOUCH_DOWN, TOUCH_UP};
+    use crate::plat::map_key; use wp2_core::events::{escape_due, Event, BUTTON, CROWN, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
     use wp2_core::pkg::{F_PAGE, F_WIDGET};
     use crate::plat::stock::KEY_BACK;
 
@@ -221,12 +223,25 @@ mod view {
             }
             return;
         }
-        if code != ui::PRESSED && code != ui::RELEASED {
+        if code != ui::PRESSED && code != ui::RELEASED && code != ui::PRESSING {
             return;
         }
         let (x, y) = ui::touch_point(e);
-        let kind = if code == ui::PRESSED { TOUCH_DOWN } else { TOUCH_UP };
         let c = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        let at = (c(x) as u16 as u32) << 16 | c(y) as u16 as u32;
+        if code == ui::PRESSING {
+            // only an app that asked, only when the finger moved; one queued at most (its point read at pop:
+            // app.rs next_event), so a slow app gets the latest point and the queue keeps room for the lift
+            if !app::MOVES.load(Ordering::Acquire) || app::MOVE_AT.swap(at, Ordering::AcqRel) == at {
+                return;
+            }
+            if !app::MOVE_QUEUED.swap(true, Ordering::AcqRel) && !to_app(Event { kind: TOUCH_MOVE, ..Event::default() }) {
+                app::MOVE_QUEUED.store(false, Ordering::Release);
+            }
+            return;
+        }
+        app::MOVE_AT.store(at, Ordering::Release);
+        let kind = if code == ui::PRESSED { TOUCH_DOWN } else { TOUCH_UP };
         to_app(Event { kind, x: c(x), y: c(y), ..Event::default() });
     }
 
@@ -384,7 +399,9 @@ mod view {
             m.failed = None;
             restore(row);
         }
-        ui::flush(ui::PUBLISHED.swap(wp2_core::gfx::EMPTY, Ordering::Acquire));
+        // (a back buffer's frame: copied to the panel's now, before LVGL draws from it)
+        let copied = ui::take_copy();
+        ui::flush(wp2_core::gfx::merge(ui::PUBLISHED.swap(wp2_core::gfx::EMPTY, Ordering::Acquire), copied));
     }
 
     // The stock exempts its own workout views from "return to watch face"; an app gets the same while it runs. Before
