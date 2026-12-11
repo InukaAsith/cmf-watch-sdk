@@ -99,7 +99,17 @@ pub fn level() -> Option<u8> {
         return None;
     }
     let cell = |o: usize| unsafe { ((GPS_INFO as usize + o) as *const u32).read_volatile() }.min(255) as u8;
-    Some(crate::status::bars(cell(0x4C), cell(0x50)))
+    // the parser clears and refills the block at each GGA: two reads that agree, as read() does
+    let both = || (cell(0x4C), cell(0x50));
+    let mut a = both();
+    for _ in 0..3 {
+        let b = both();
+        if a == b {
+            break;
+        }
+        a = b;
+    }
+    Some(crate::status::bars(a.0, a.1))
 }
 
 // UI thread, app thread aborted

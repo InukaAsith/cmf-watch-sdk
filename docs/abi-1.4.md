@@ -557,7 +557,8 @@ there: `Malformed`). A MOVES record alone in an `lv_submit` batch:
 The loader takes LVGL's PRESSING on the image and the root: a new point is kept (`app::MOVE_AT`) and one
 `TOUCH_MOVE` (kind 12) is queued unless one already waits; `next_event` fills in the latest point when the app reads
 it. So a frame that takes long skips the points between instead of lagging behind the finger, and the 16-slot queue
-always has room for the TOUCH_UP. TOUCH_DOWN and TOUCH_UP set the point too, so a move never reports a stale one.
+always has room for the TOUCH_UP. TOUCH_DOWN and TOUCH_UP set the point too, and a move still queued at the lift is skipped (TOUCH_UP has the last
+point), so a move never reports another touch's point.
 
 ## The back swipe off (SDK only)
 
@@ -578,7 +579,10 @@ can ask for a back buffer: `Api::whole_frames(on: bool) -> i32`, `0`, `-12` when
 
 With it, the draw calls write the back buffer (it starts as a copy of the panel's). `present()` hands its dirty box to
 the UI thread (`ui::COPY`) and waits, 60 ms at most, until the tick has copied those rows into the panel's buffer and
-invalidated them: LVGL only ever reads whole frames. A resume copies the whole back buffer. Off copies the last frame
+invalidated them: LVGL only ever reads whole frames, as long as the UI tick keeps up. When the copy waits past
+60 ms (the tick held up), `present()` returns and what the app draws next may reach the panel with that copy;
+a resume copies the back buffer as it is. The back buffer keeps the same 1.5 MiB of the heap free as MEM
+(`-12` otherwise). A resume copies the whole back buffer. Off copies the last frame
 across and frees it; stopping the app frees it.
 
 ## App memory (next loader, no ABI bump)

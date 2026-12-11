@@ -169,6 +169,10 @@ pub fn frames(on: bool) -> i32 {
     }
     if on {
         if BACK.load(Ordering::Acquire).is_null() {
+            // the stock reboots when its own allocation does not fit: the same spare as MEM (lvcmd::MEM_SPARE)
+            if heap::free_bytes().checked_sub(FB_BYTES).is_none_or(|left| left < wp2_core::lvcmd::MEM_SPARE) {
+                return E_NOMEM;
+            }
             let b = heap::alloc(FB, FB_BYTES, 0x40);
             if b.is_null() {
                 return E_NOMEM;
@@ -179,14 +183,17 @@ pub fn frames(on: bool) -> i32 {
         }
     } else {
         wait_copied();
-        let b = BACK.swap(null_mut(), Ordering::SeqCst);
-        // the UI thread may still be copying from it (a resume's whole copy, a copy past COPY_WAIT_MS)
-        while COPYING.load(Ordering::SeqCst) {
-            stock!(OS_SLEEP, fn(u32))(1);
-        }
+        let b = BACK.load(Ordering::SeqCst);
         if !b.is_null() {
-            // the panel's buffer gets the last frame
+            // the panel's buffer gets the last frame, while BACK still names it (a stop now frees it: frames_stop)
             unsafe { core::ptr::copy_nonoverlapping(b, fb, FB_BYTES as usize) };
+            BACK.store(null_mut(), Ordering::SeqCst);
+            // the UI thread may still be copying from it (a resume's whole copy, a copy past COPY_WAIT_MS)
+            while COPYING.load(Ordering::SeqCst) {
+                stock!(OS_SLEEP, fn(u32))(1);
+            }
+            // ponytail: a stop between the store above and this free leaks the 434 KB (a few ms window); an
+            // owner the UI thread frees from would close it if it ever shows up
             unsafe { heap::free(FB, b) };
             mark(gfx::FULL);
         }

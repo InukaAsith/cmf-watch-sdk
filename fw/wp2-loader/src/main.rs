@@ -235,10 +235,15 @@ mod view {
             if !app::MOVES.load(Ordering::Acquire) || app::MOVE_AT.swap(at, Ordering::AcqRel) == at {
                 return;
             }
-            if !app::MOVE_QUEUED.swap(true, Ordering::AcqRel) && !to_app(Event { kind: TOUCH_MOVE, ..Event::default() }) {
-                app::MOVE_QUEUED.store(false, Ordering::Release);
+            let queued = app::MOVE.compare_exchange(app::MOVE_NONE, app::MOVE_QUEUED, Ordering::AcqRel, Ordering::Acquire);
+            if queued.is_ok() && !to_app(Event { kind: TOUCH_MOVE, ..Event::default() }) {
+                app::MOVE.store(app::MOVE_NONE, Ordering::Release);
             }
             return;
+        }
+        if code == ui::RELEASED {
+            // a move still queued is this drag's: TOUCH_UP has its last point, and MOVE_AT is the next touch's soon
+            let _ = app::MOVE.compare_exchange(app::MOVE_QUEUED, app::MOVE_ENDED, Ordering::AcqRel, Ordering::Acquire);
         }
         app::MOVE_AT.store(at, Ordering::Release);
         let kind = if code == ui::PRESSED { TOUCH_DOWN } else { TOUCH_UP };
