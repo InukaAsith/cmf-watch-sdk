@@ -19,6 +19,9 @@ OUT = paths.ROOT / "runs" / "widget-templates"
 X, W, H = 61, 344, 166
 TOP, BOTTOM = 61, 239
 OLD_STUBS = {n: p for n in (8, 9) if (p := os.environ.get(f"WP2_STUB{n}_APP"))}  # test_widget_old_stubs_e2e.py
+# stubs up to 10 take a loader of at most 64 KiB; the current loader has been over since the audio/mic one, so the
+# old-stub scenarios boot the templates loader release instead (the newest that still fits)
+TEMPLATES_LOADER = Path(p) if (p := os.environ.get("WP2_TEMPLATES_LOADER")) else None
 REC = install.columns_record([("Now", 0, "21°"), ("10:00", 1, "19°"), ("11:00", 2, "-3°")])
 BG = (26, 28, 31)  # the tile, as the emulator frame reads RGB565 0x2966
 
@@ -73,7 +76,7 @@ class WidgetTemplatesTest(unittest.TestCase):
         OUT.mkdir(parents=True, exist_ok=True)
         with harness.installed(["loader", "widget-columns", "hello"], name="widget-templates") as (emu, port):
             cli = lambda *a: harness.cli_out([*a, "--hci-port", port])
-            self.assertEqual(json.loads(cli("list"))["stub"]["version"], 10)
+            self.assertEqual(json.loads(cli("list"))["stub"]["version"], 12)
             cli("cards", "set", "widgets:0x40/1,0x40/2")
             harness.ready(emu)
             names = self.shot(emu, "0-names")
@@ -170,9 +173,11 @@ class WidgetTemplatesTest(unittest.TestCase):
             frame = self.shot(emu, "7-count-below-index")
             self.same_card(frame, TOP, whole, (0,), "pixels past the count are not read")
 
-    @skipUnless(OLD_STUBS, "set WP2_STUB8_APP, WP2_STUB9_APP (older patched app.bin)")
+    @skipUnless(OLD_STUBS and TEMPLATES_LOADER,
+                "set WP2_STUB8_APP, WP2_STUB9_APP and WP2_TEMPLATES_LOADER (the templates loader release)")
     def test_update_from_old_stubs_keeps_the_card(self):
-        """Installed under stub 8 or 9, then the same NOR data and NAND boot stub 10's app.bin; nothing reinstalled."""
+        """Installed under stub 8 or 9 (on the templates loader release), then the same NOR data and NAND boot this
+        build's app.bin; nothing reinstalled."""
         OUT.mkdir(parents=True, exist_ok=True)
         for old in OLD_STUBS:
             with self.subTest(stub=old):
@@ -184,7 +189,9 @@ class WidgetTemplatesTest(unittest.TestCase):
             emu.wait_uart("launcher enter", 60)
             emu.keep_awake()
             for name in ("loader", "widget-columns"):
-                harness.cli_out(["install", paths.ROOT / "target" / f"{name}.wp2app", "--hci-port", port])
+                # the templates loader: the current one is over the old stubs' 64 KiB
+                path = TEMPLATES_LOADER if name == "loader" else paths.ROOT / "target" / f"{name}.wp2app"
+                harness.cli_out(["install", path, "--hci-port", port])
             harness.cli_out(["cards", "set", "widgets:0x40/1", "--hci-port", port])
             self.assertEqual(json.loads(harness.cli_out(["list", "--hci-port", port]))["stub"]["version"], old)
             harness.open_app(emu, 0)
@@ -195,7 +202,7 @@ class WidgetTemplatesTest(unittest.TestCase):
 
             harness.swap_app(emu, (paths.ROOT / "target" / "app-wp2.bin").read_bytes())
             listing = json.loads(harness.cli_out(["list", "--hci-port", port]))
-            self.assertEqual(listing["stub"]["version"], 10)
+            self.assertEqual(listing["stub"]["version"], 12)
             self.assertEqual(listing["slots"]["0"]["name"], "widget-columns", "the same NAND")
             harness.ready(emu)
             self.assertEqual(harness.read_file(emu, b"/NAND:/wp2apps/0.wgt", 128),

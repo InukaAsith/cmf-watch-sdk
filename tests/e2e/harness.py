@@ -198,17 +198,22 @@ class Emu:
         self.sleep(pause)
 
     def gdb(self, *commands) -> str:
-        self.qmp.hmp(f"gdbserver tcp::{self.gdb_port}")
-        script = self.run / "e2e.gdb"
-        script.write_text("\n".join(["set architecture armv7e-m", f"target remote :{self.gdb_port}",
-                                     *commands, "detach"]) + "\n")
-        try:
-            result = subprocess.run(["gdb", "-batch", "-x", str(script)], capture_output=True, text=True, timeout=120)
-        finally:
-            self.qmp.hmp("gdbserver none")
-        if result.returncode or "Error" in result.stderr:
-            raise RuntimeError(f"gdb failed:\n{result.stdout}{result.stderr}")
-        return result.stdout
+        for attempt in (0, 1):
+            self.qmp.hmp(f"gdbserver tcp::{self.gdb_port}")
+            script = self.run / "e2e.gdb"
+            script.write_text("\n".join(["set architecture armv7e-m", f"target remote :{self.gdb_port}",
+                                         *commands, "detach"]) + "\n")
+            try:
+                result = subprocess.run(["gdb", "-batch", "-x", str(script)], capture_output=True, text=True, timeout=120)
+            finally:
+                self.qmp.hmp("gdbserver none")
+            if not (result.returncode or "Error" in result.stderr):
+                return result.stdout
+            if attempt and "Connection reset by peer" not in result.stderr:
+                break
+            # the gdbserver listener was just closed by the previous call and not ready again: retry once
+            time.sleep(1)
+        raise RuntimeError(f"gdb failed:\n{result.stdout}{result.stderr}")
 
     def peek(self, addr: int, size: int) -> bytes:
         dump = self.run / "peek.bin"

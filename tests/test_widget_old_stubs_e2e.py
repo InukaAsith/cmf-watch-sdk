@@ -3,8 +3,11 @@
 before the stub 10 OTA.
 
 Needs WP2_STUB8_APP and WP2_STUB9_APP, patched app.bin files built from tag stub-v8 and from 516990f (`git archive`,
-its scripts/build-fw, target/app-wp2.bin); for the older loaders also WP2_OLD_LOADERS, their release assets separated by ':'
-(`gh release download loader-...`). Besides them target/app-wp2.bin (stub 10), target/loader.wp2app and widget-columns.
+its scripts/build-fw, target/app-wp2.bin); WP2_TEMPLATES_LOADER, the templates loader release
+(gh release download loader-2026-11-23-cccaf79): stubs up to 10 take a loader of at most 64 KiB and the current
+loader is over, so the old-stub watches boot that release, the newest that fits and takes v2 records. For the older
+loaders also WP2_OLD_LOADERS, their release assets separated by ':' (`gh release download loader-...`). Besides them
+target/app-wp2.bin (this build's stub), target/loader.wp2app and widget-columns.
 Frames go to runs/widget-old-stubs/."""
 import asyncio
 from contextlib import contextmanager
@@ -23,6 +26,9 @@ from wp2apps import cli as wp2, firmware, install, package, paths
 OUT = paths.ROOT / "runs" / "widget-old-stubs"
 OLD_STUBS = {n: p for n in (8, 9) if (p := os.environ.get(f"WP2_STUB{n}_APP"))}
 OLD_LOADERS = [Path(p) for p in os.environ.get("WP2_OLD_LOADERS", "").split(":") if p]
+# stubs up to 10 take a loader of at most 64 KiB; the current loader has been over since the audio/mic one, so the
+# old-stub watches come up on the templates loader release instead (the newest that still fits)
+TEMPLATES_LOADER = Path(p) if (p := os.environ.get("WP2_TEMPLATES_LOADER")) else None
 PKG = b"/NAND:/wp2apps/0.pkg"
 WGT = b"/NAND:/wp2apps/0.wgt"
 
@@ -45,13 +51,16 @@ def session(port, action):
     return asyncio.run(wp2.with_watch(type("Args", (), {"hci_port": int(port), "address": None})(), action))
 
 
-@skipUnless(harness.E2E and OLD_STUBS, "set WP2_E2E=1 and WP2_STUB8_APP, WP2_STUB9_APP (older patched app.bin)")
+@skipUnless(harness.E2E and OLD_STUBS and TEMPLATES_LOADER,
+            "set WP2_E2E=1, WP2_STUB8_APP, WP2_STUB9_APP and WP2_TEMPLATES_LOADER (the templates loader release)")
 class OldStubsTest(unittest.TestCase):
     def setUp(self):
         self.full = (paths.ROOT / "target" / "widget-columns.wp2app").read_bytes()
         self.plain = package.strip_trailer(self.full)
         self.assertTrue(package.parse(self.full).widget_icons, "the fixture has a trailer")
-        self.loader = paths.ROOT / "target" / "loader.wp2app"
+        # the templates loader release: the current loader is over the old stubs' 64 KiB, so an old-stub watch can
+        # only have a released one, and the newest that takes v2 records is this
+        self.loader = TEMPLATES_LOADER
 
     def falls_back(self, emu, name):
         """widget-columns writes the v1 card only when widget_columns returned exactly -22"""
@@ -115,10 +124,10 @@ class OldStubsTest(unittest.TestCase):
     @skipUnless(OLD_LOADERS, "set WP2_OLD_LOADERS (released loader packages)")
     def test_released_loaders_run_the_app_and_answer_22(self):
         for loader in OLD_LOADERS:
-            for stub in (*OLD_STUBS, 10):  # 10: after the OTA, before the loader update, with the trailer on NAND
+            for stub in (*OLD_STUBS, 12):  # 12 (this build): after the OTA, before the loader update, with the trailer on NAND
                 name = f"stub{stub}-{loader.stem}"
                 with self.subTest(name), watch(stub, loader, name) as (emu, port):
-                    session(port, lambda s: install.upload(s, 0, self.full if stub == 10 else self.plain))
+                    session(port, lambda s: install.upload(s, 0, self.full if stub == 12 else self.plain))
                     self.falls_back(emu, name)
 
 

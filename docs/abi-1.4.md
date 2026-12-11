@@ -361,7 +361,8 @@ can't be read back. So the stub answers its own release:
 - Request: `INFO` (`0x90A0`) with slot `STUB_SLOT` = `0xFE`, under the stock session or `K` like every stub frame.
 - Reply (`0xB0A0`): `status` (0) ‖ `STUB_VERSION` (u32 LE) ‖ `LOADER_ABI_MINOR` (u8), 6 bytes. `STUB_VERSION` lives
   in `fw/wp2-core/src/layout.rs`; bump it with every stub change that goes out by OTA. It is not the stub header's
-  `version` (the header format, which `wp2apps firmware` requires to be 1).
+  `version` (the header format, which `wp2apps firmware` requires to be 1..3; 2 adds the guard's hooks, 3 the
+  procedural widget, image and data source hooks).
 - An older stub parses `0xFE` as a bad slot and answers `BadRequest` (1): version 1. Stock firmware has no stub and
   doesn't answer at all. One request tells the three apart: no reply, `01`, `00 …`.
 - Host: `install.stub` (`wp2apps list` prints it as `stub`).
@@ -388,6 +389,11 @@ can't be read back. So the stub answers its own release:
   stub up to 10 refuses a bigger loader (`BEGIN` `BadRequest` past `64 + 2 × 64 KiB`, else `END` `Invalid`) and keeps
   the installed one. Hosts read the stub version first and install a loader over 64 KiB only on stub 11 or later
   (`install.install`). Order: the OTA (stub 11), then the loader.
+- Stub 12 (no ABI bump): the Watch 3 Pro's faces run on the Watch Pro 2 (`docs/recon.md`, "Watch 3 Pro faces").
+  Procedural face widget types 4..7 are drawn and an unknown one is skipped instead of taking the face down
+  (`wfproc.rs`), image format 28 (ETC2) is decoded to cf 5 while the face loads (`wfimg.rs`), and data source `0x99`
+  (the face's colour theme) is answered (`wfsrc.rs`). Stub header version 3 adds the hooks (fields 14..18). Order:
+  the OTA (stub 12), then the loader; a loader is not needed for the faces.
 
 ## 16 app slots (stub 8, loader of 2026-11-19, no ABI bump)
 
@@ -402,7 +408,8 @@ can't be read back. So the stub answers its own release:
   view ids end at 237; `wp2apps firmware` adds 17 table entries). Stub 8 with `PUSH` is `0x2F31` bytes
   and stub + table exactly `0x4000`: the stub's flash region went from `0x3000` to `0x5000` and `STUB_MAX` from
   `0x4000` to `0x6000` so the next change has room. Both are budgets of our own (the NOR app partition has ≈ 964 KiB
-  free after `app.bin`, `docs/recon.md`).
+  free after `app.bin`, `docs/recon.md`) Stub 12 with the Watch 3 Pro faces is `0x59E8` bytes: the region went to
+  `0x6000` and `STUB_MAX` to `0x7000`.
   The phone's `0x906D` view card carries the id as `u16` LE: `02 00 07 01` is slot 15's page.
 - **Widgets.** `0x40` with `param_id = slot + 1`, so `1..16`.
 - **Loader.** Reads the stub's release from `StubRam.stub_version` behind `version_magic = "WPSV"` (stub 8 sets both
