@@ -126,6 +126,6 @@ impl Voice {
 
     /// Bytes a second the mic has given so far.
     pub fn rate(&self, api: &Api) -> u32 {
-        self.bytes * 1000 / api.now().wrapping_sub(self.start).max(1)
+        (u64::from(self.bytes) * 1000 / u64::from(api.now().wrapping_sub(self.start).max(1))) as u32
     }
 }

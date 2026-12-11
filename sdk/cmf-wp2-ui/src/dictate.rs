@@ -259,10 +259,8 @@ impl Dictate {
 
     pub fn tap(&mut self, api: &Api, x: i32, y: i32) -> Out {
         match self.phase {
-            Phase::Failed => {
-                self.phase = Phase::Off;
-                Out::Cancel
-            }
+            // the phone's error leaves the mic open: cancel closes it
+            Phase::Failed => self.cancel(api),
             Phase::Listening => {
                 if (y - BTN_Y).abs() < 40 && (x - NO_X).abs() < 40 {
                     return self.cancel(api);
