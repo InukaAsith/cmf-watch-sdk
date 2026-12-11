@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use wp2_core::gfx::{self, Canvas, H, W};
 use crate::plat::heap::{self, FB};
 use wp2_core::layout::E_NOMEM;
@@ -30,6 +30,8 @@ pub static PUBLISHED: AtomicU32 = AtomicU32::new(gfx::EMPTY);
 // thread copies before LVGL draws, so LVGL never reads a frame half drawn (a map cleared and drawn again flickered).
 static BACK: AtomicPtr<u8> = AtomicPtr::new(null_mut());
 static COPY: AtomicU32 = AtomicU32::new(gfx::EMPTY);
+// the UI thread is reading BACK (copy_back): frames(false) frees it only after
+static COPYING: AtomicBool = AtomicBool::new(false);
 /// how long present() waits for the copy (the UI thread may be held up: screen off)
 const COPY_WAIT_MS: u32 = 60;
 
@@ -177,7 +179,11 @@ pub fn frames(on: bool) -> i32 {
         }
     } else {
         wait_copied();
-        let b = BACK.swap(null_mut(), Ordering::AcqRel);
+        let b = BACK.swap(null_mut(), Ordering::SeqCst);
+        // the UI thread may still be copying from it (a resume's whole copy, a copy past COPY_WAIT_MS)
+        while COPYING.load(Ordering::SeqCst) {
+            stock!(OS_SLEEP, fn(u32))(1);
+        }
         if !b.is_null() {
             // the panel's buffer gets the last frame
             unsafe { core::ptr::copy_nonoverlapping(b, fb, FB_BYTES as usize) };
@@ -228,18 +234,20 @@ pub fn take_copy() -> u32 {
     c
 }
 
+// UI thread. COPYING is set before BACK is read (SeqCst both sides): frames(false) on the app thread takes BACK,
+// then waits for COPYING to clear before it frees the buffer.
 fn copy_back(b: u32) {
-    let back = BACK.load(Ordering::Acquire);
+    COPYING.store(true, Ordering::SeqCst);
+    let back = BACK.load(Ordering::SeqCst);
     let fb = ui().fb;
-    let Some([x0, y0, x1, y1]) = gfx::area(b) else { return };
-    if back.is_null() || fb.is_null() {
-        return;
+    if let (Some([x0, y0, x1, y1]), false, false) = (gfx::area(b), back.is_null(), fb.is_null()) {
+        let n = (x1 + 1 - x0) * 2;
+        for y in y0..=y1 {
+            let at = (y * W + x0) * 2;
+            unsafe { core::ptr::copy_nonoverlapping(back.add(at), fb.add(at), n) };
+        }
     }
-    let n = (x1 + 1 - x0) * 2;
-    for y in y0..=y1 {
-        let at = (y * W + x0) * 2;
-        unsafe { core::ptr::copy_nonoverlapping(back.add(at), fb.add(at), n) };
-    }
+    COPYING.store(false, Ordering::SeqCst);
 }
 
 // Writes rows y0..=y1 of the box back from the PSRAM cache, then invalidates the box (the image is at 0, 0).

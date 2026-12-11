@@ -42,6 +42,40 @@ pub const FROM_SWIPE: i16 = 1;
 
 /// [`Api::swipe_back`]: the back swipe's BUTTON reaches the app.
 static SWIPE_BACK: AtomicBool = AtomicBool::new(true);
+/// A [`Memory`] lives: the loader keeps one block an app, and asking again would free the one in use.
+static MEM_TAKEN: AtomicBool = AtomicBool::new(false);
+#[cfg(not(wp2_sim))]
+static MEM_FREE: &[u8] = &[0x1F, 4, 0, 0, 0, 0, 0, 0];
+
+/// The app's one block of extra RAM ([`Api::memory`]); its bytes are borrowed through it, and dropping it gives the
+/// block back to the watch.
+pub struct Memory {
+    at: *mut u8,
+    len: usize,
+    #[cfg_attr(wp2_sim, allow(dead_code))]
+    submit: extern "C" fn(buf: *const u8, len: usize) -> i32,
+}
+
+impl core::ops::Deref for Memory {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl core::ops::DerefMut for Memory {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        #[cfg(not(wp2_sim))]
+        (self.submit)(MEM_FREE.as_ptr(), MEM_FREE.len());
+        MEM_TAKEN.store(false, Ordering::Release);
+    }
+}
 
 /// [`Api::media_key`] commands, as the stock music controls send them.
 pub const MEDIA_PLAY: u8 = 1;
@@ -357,32 +391,35 @@ impl Api {
     }
 
     /// A block of `size` bytes of the watch's RAM beyond the app's own 128 KiB (at most 1 MiB, 8-aligned, contents
-    /// unset), for data too big for the app block: a map app keeps the map round you in it. One block an app:
-    /// asking again gives the old one back first (its slice must not be used after), `0` gives it back. The loader
-    /// frees it when the app ends. None when the watch could not spare it (it keeps 1.5 MiB for its own screens) or
-    /// on an older loader.
-    pub fn memory(&self, size: usize) -> Option<&'static mut [u8]> {
-        if self.abi_minor < 2 || size > 1024 * 1024 {
+    /// unset), for data too big for the app block: a map app keeps the map round you in it. One block an app: while
+    /// a [`Memory`] lives, asking again is `None`; dropping it gives the block back, and the loader frees it when the
+    /// app ends. None for size 0, when the watch could not spare it (it keeps 1.5 MiB for its own screens) or on an
+    /// older loader.
+    pub fn memory(&self, size: usize) -> Option<Memory> {
+        if self.abi_minor < 2 || size == 0 || size > 1024 * 1024 || MEM_TAKEN.swap(true, Ordering::Acquire) {
             return None;
         }
         #[cfg(not(wp2_sim))]
-        {
+        let at = {
             // lv_submit takes only buffers inside the app block: a static, not the stack
             static mut REC: [u8; 8] = [0x1F, 4, 0, 0, 0, 0, 0, 0];
             let rec = unsafe { &mut *core::ptr::addr_of_mut!(REC) };
             rec[4..].copy_from_slice(&(size as u32).to_le_bytes());
-            let at = (self.lv_submit)(rec.as_ptr(), rec.len());
-            if at <= 0 || size == 0 {
-                return None;
+            match (self.lv_submit)(rec.as_ptr(), rec.len()) {
+                at if at > 0 => at as usize as *mut u8,
+                _ => {
+                    MEM_TAKEN.store(false, Ordering::Release);
+                    return None;
+                }
             }
-            Some(unsafe { core::slice::from_raw_parts_mut(at as usize as *mut u8, size) })
-        }
+        };
         // the simulator: a host buffer (its addresses don't fit the loader's i32 answer)
         #[cfg(wp2_sim)]
-        {
+        let at = {
             static mut SIM_MEM: [u8; 1024 * 1024] = [0; 1024 * 1024];
-            (size > 0).then(|| unsafe { &mut (&mut *core::ptr::addr_of_mut!(SIM_MEM))[..size] })
-        }
+            core::ptr::addr_of_mut!(SIM_MEM).cast::<u8>()
+        };
+        Some(Memory { at, len: size, submit: self.lv_submit })
     }
 
     /// Shows (`true`, as every app starts) or hides the loader's status bar (the time and GPS bars at the top of
@@ -1010,6 +1047,29 @@ mod tests {
     extern "C" fn echo(buf: *const u8, len: usize) -> i32 {
         let r = unsafe { core::slice::from_raw_parts(buf, len) };
         r.iter().enumerate().map(|(i, &b)| (i as i32 + 1) * b as i32).sum()
+    }
+
+    static MEM_SIZES: std::sync::Mutex<std::vec::Vec<u32>> = std::sync::Mutex::new(std::vec::Vec::new());
+    extern "C" fn mem(buf: *const u8, len: usize) -> i32 {
+        let r = unsafe { core::slice::from_raw_parts(buf, len) };
+        let size = u32::from_le_bytes(r[4..8].try_into().unwrap());
+        MEM_SIZES.lock().unwrap().push(size);
+        // never dereferenced here: an address the loader would give, or no memory for 999
+        if size == 999 { -12 } else { 0x2000_0000 }
+    }
+
+    #[test]
+    fn memory_is_one_handle_at_a_time() {
+        let api = table(ABI, ABI_MINOR);
+        api.lv_submit = mem;
+        assert!(api.memory(999).is_none(), "no memory");
+        let m = api.memory(64).expect("a failed ask leaves none taken");
+        assert_eq!(m.len(), 64);
+        assert!(api.memory(64).is_none(), "the block in use is not freed by a second ask");
+        drop(m);
+        assert!(api.memory(32).is_some(), "dropped: free to ask again");
+        assert!(api.memory(0).is_none());
+        assert_eq!(*MEM_SIZES.lock().unwrap(), [999, 64, 0, 32, 0]);
     }
 
     #[test]

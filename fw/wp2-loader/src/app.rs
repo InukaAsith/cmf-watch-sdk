@@ -161,6 +161,8 @@ pub fn pause_tick() {
         // no motor::off() here: the popup may already buzz the motor itself (charge popup: 300 ms);
         // the watchdog right after this cuts the motor only if the app left it on
         QUEUE.clear();
+        // a TOUCH_MOVE the clear dropped: the next move may queue again
+        MOVE_QUEUED.store(false, Ordering::Release);
         QUEUE.push(Event { kind: PAUSE, ..Event::default() });
     } else {
         QUEUE.push(Event { kind: RESUME, ..Event::default() });

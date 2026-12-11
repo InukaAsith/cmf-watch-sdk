@@ -585,7 +585,7 @@ across and frees it; stopping the app frees it.
 
 An app's block is 128 KiB, code and data together; some apps need more RAM than that for data they read from NAND
 or the phone (an offline map app keeps the cells of the map round you). The loader lends
-one block of the RES heap: `Api::memory(size) -> Option<&'static mut [u8]>`. A MEM record alone in an `lv_submit`
+one block of the RES heap: `Api::memory(size) -> Option<Memory>`, a handle the bytes are borrowed through. A MEM record alone in an `lv_submit`
 batch:
 
 ```text
@@ -594,8 +594,8 @@ batch:
 
 - Reply: the block's address (8-aligned, a positive `i32`: RAM is below `0x8000_0000`), contents unset; `-12` when
   the heap could not spare it; `-22` (`Malformed`) on an older loader.
-- One block an app. Asking again frees the old block first (the old slice must not be used after), and `0` only
-  frees it. The loader frees it when the app ends, on every way out (`app::stop_app`).
+- One block an app. Asking again frees the old block first, and `0` only frees it. The SDK keeps one `Memory` at
+  a time (`memory` is `None` while one lives) and sends `0` when it is dropped, so no slice outlives its block. The loader frees it when the app ends, on every way out (`app::stop_app`).
 - The stock reboots when one of its own allocations does not fit (docs/recon.md, "JHeap never returns NULL"), so
   a block must leave `MEM_SPARE` (1.5 MiB) of the heap free (`wp2_core::lvcmd::mem_ok`), on top of `heap::alloc`'s
   free-list check. Emulator: with the loader, a map app, its back buffer and a 1 MiB block, 3.55 MB of the heap is
