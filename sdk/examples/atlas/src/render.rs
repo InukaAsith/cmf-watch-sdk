@@ -96,15 +96,9 @@ pub fn area() -> (i32, i32) {
     unsafe { AREA }
 }
 
-/// The right edge of the panel's square where the pins were last drawn: 466, or its place in the canvas.
-static mut DRAWN_SIDE: i32 = 466;
-
-pub fn area_drawn() -> i32 {
-    unsafe { DRAWN_SIDE }
-}
-
-/// Draws into a `w` × `h` canvas from here, (466, 466) back to the panel. Names go only where the panel lies in it
-/// at the view's own place (centred): the same names, in the same places, as drawn on the panel itself.
+/// Draws into a `w` × `h` canvas from here, (466, 466) back to the panel. Names go all over it (placed as the map
+/// is, so the same names in the same places as on the panel itself); the screen's buttons lie where the panel lies
+/// in it at the view's own place (centred).
 pub fn set_area(w: i32, h: i32) {
     unsafe {
         AREA = (w, h);
@@ -112,7 +106,7 @@ pub fn set_area(w: i32, h: i32) {
     }
 }
 
-/// Where the panel lies in the area for the names (its top left).
+/// Where the panel lies in the area for the buttons' boxes (its top left).
 static mut LABELS: (i32, i32) = (0, 0);
 
 pub fn origin() -> (i32, i32) {
@@ -131,13 +125,6 @@ pub fn set_origin(x: i32, y: i32) {
 fn clip(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))> {
     let (aw, ah) = area();
     clip_at(a, b, -m, aw.max(ah) + m)
-}
-
-/// The part of a→b inside the panel's square for the names, shrunk by `m`.
-fn clip_names(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))> {
-    let (lx, ly) = unsafe { LABELS };
-    let (a, b) = ((a.0 - lx, a.1 - ly), (b.0 - lx, b.1 - ly));
-    clip_at(a, b, m, 466 - m).map(|(p, q)| ((p.0 + lx, p.1 + ly), (q.0 + lx, q.1 + ly)))
 }
 
 fn clip_at(a: (i32, i32), b: (i32, i32), lo: i32, hi: i32) -> Option<((i32, i32), (i32, i32))> {
@@ -319,68 +306,74 @@ fn text_along(s: &mut Dyn, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
     }
 }
 
-// --- labels that don't overlap
+// --- labels placed as the map is, not as the panel is: each where its place on the map puts it, the same frame
+// after frame. Those just past the panel's edge are placed too (not drawn), so one coming in finds its spot as it
+// was; one under a button keeps its spot unseen (the labels it covers stay hidden, not shuffled in and out).
 
-const MAX_BOXES: usize = 96;
-struct Boxes {
-    b: [(i32, i32, i32, i32); MAX_BOXES],
-    n: usize,
-}
+const MAX_BOXES: usize = 320;
+/// How far past the panel's edge labels are placed.
+const MARGIN: i32 = 140;
+/// Streets named this frame: a name again only this far (panel px, across) from where it already is, and along a
+/// street about every REPEAT.
+const MAX_PLACED: usize = 64;
+const APART: i32 = 150;
+const REPEAT: i32 = 200;
 
-impl Boxes {
-    /// On the round panel (on a canvas: inside it) and clear of the first `n` boxes.
-    fn free(&self, n: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        let (lx, ly) = unsafe { LABELS };
-        let inside = |x: i32, y: i32| (x - lx - 233) * (x - lx - 233) + (y - ly - 233) * (y - ly - 233) < 222 * 222;
-        inside(x0, y0)
-            && inside(x1, y0)
-            && inside(x0, y1)
-            && inside(x1, y1)
-            && !self.b[..n]
-                .iter()
-                .any(|&(a0, b0, a1, b1)| x0 < a1 && a0 < x1 && y0 < b1 && b0 < y1)
-    }
-
-    /// Takes the box if it is free and on the round panel.
-    fn take(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        if self.n == MAX_BOXES || !self.free(self.n, x0, y0, x1, y1) {
-            return false;
-        }
-        self.b[self.n] = (x0, y0, x1, y1);
-        self.n += 1;
-        true
-    }
-
-    /// Takes all of `bs` or none (they may overlap each other, not what was taken before).
-    fn take_all(&mut self, bs: &[(i32, i32, i32, i32)]) -> bool {
-        let n = self.n;
-        if n + bs.len() > MAX_BOXES
-            || !bs
-                .iter()
-                .all(|&(x0, y0, x1, y1)| self.free(n, x0, y0, x1, y1))
-        {
-            return false;
-        }
-        self.b[n..n + bs.len()].copy_from_slice(bs);
-        self.n += bs.len();
-        true
-    }
-}
-
-type Best = (u16, (i16, i16), (i16, i16), u8);
+type Box4 = (i32, i32, i32, i32);
 
 /// The drawing's buffers, kept in the icon's memory (ram.rs).
 #[repr(C)]
 pub struct Buffers {
     ring: [(i16, i16); MAX_RING],
     bits: [u8; TW / 8 * TH],
-    best: [Best; scene::MAX_NAMES],
+    boxes: [(i16, i16, i16, i16); MAX_BOXES],
+    placed: [(u16, i16, i16); MAX_PLACED],
     pins: [((i16, i16), (i32, i32)); MAX_PINS],
 }
-/// Per name: its street's longest piece on the panel (length² / 16, ends, its road's class).
 
-fn best() -> &'static mut [Best; scene::MAX_NAMES] {
-    &mut crate::ram::ram().draw.best
+/// Boxes taken and streets named this frame.
+static mut N_BOXES: usize = 0;
+static mut N_PLACED: usize = 0;
+
+fn hit(a: Box4, b: Box4) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+fn near_panel(p: (i32, i32)) -> bool {
+    on_panel(p, MARGIN)
+}
+
+/// Takes all of `bs` if none overlaps a box taken before (they may overlap each other).
+fn take(bs: &[Box4]) -> bool {
+    let (b, n) = unsafe { (&mut crate::ram::ram().draw.boxes, &mut *core::ptr::addr_of_mut!(N_BOXES)) };
+    let wide = |y: (i16, i16, i16, i16)| (i32::from(y.0), i32::from(y.1), i32::from(y.2), i32::from(y.3));
+    if *n + bs.len() > MAX_BOXES || bs.iter().any(|&x| b[..*n].iter().any(|&y| hit(x, wide(y)))) {
+        return false;
+    }
+    for &x in bs {
+        b[*n] = (x.0 as i16, x.1 as i16, x.2 as i16, x.3 as i16);
+        *n += 1;
+    }
+    true
+}
+
+/// Seen: in what is drawn into and clear of the screen's buttons (on a canvas: where the panel lies in it).
+fn seen(keep: &[Box4], bs: &[Box4]) -> bool {
+    let ((aw, ah), (lx, ly)) = (area(), unsafe { LABELS });
+    bs.iter().any(|&b| hit(b, (0, 0, aw, ah)))
+        && !bs.iter().any(|&b| keep.iter().any(|&k| hit(b, (k.0 + lx, k.1 + ly, k.2 + lx, k.3 + ly))))
+}
+
+/// A new frame's labels: nothing placed yet (Offline Maps places its cells' labels together, `labels` each).
+pub fn begin() {
+    unsafe {
+        N_BOXES = 0;
+        N_PLACED = 0;
+    }
+}
+
+fn hash(t: &str) -> u16 {
+    t.bytes().fold(5381u16, |h, b| h.wrapping_mul(33) ^ u16::from(b))
 }
 
 /// What a zoom shows: the farther out, the fewer roads (all of a town's side streets at 5 m a pixel are a mesh
@@ -534,10 +527,6 @@ fn draw_dyn(s: &mut Dyn, sc: &Scene, v: &View, route: &[(i16, i16)], keep: &[(i3
         }
     }
     // roads, minor first
-    let best = best();
-    *best = [(0, (0, 0), (0, 0), 0); scene::MAX_NAMES];
-    *pins().1 = 0;
-    unsafe { DRAWN_SIDE = LABELS.0 + 466 };
     for class in ORDER {
         if !shows_line(class, v.k) {
             continue;
@@ -572,55 +561,6 @@ fn draw_dyn(s: &mut Dyn, sc: &Scene, v: &View, route: &[(i16, i16)], keep: &[(i3
             let _ = name;
         }
     }
-    // each street's longest piece on the panel carries its name (the name lines, as the zoom shows their street)
-    for r in sc.recs() {
-        let Rec::Line { class, name, pts } = r else {
-            continue;
-        };
-        // only main roads' names far out: no need for the others' pieces
-        if class < scene::CARRIER
-            || usize::from(name) >= scene::MAX_NAMES
-            || !shows_line(class - scene::CARRIER, v.k)
-            || !shows_name(class - scene::CARRIER, v.k)
-        {
-            continue;
-        }
-        // runs of segments that keep within ~12° of the run's first: the longest carries the name
-        let mut prev: Option<(i32, i32)> = None;
-        let mut run: Option<((i32, i32), (i32, i32), u16)> = None;
-        for p in pts {
-            let q = v.px(p);
-            if let Some(o) = prev {
-                match clip_names(o, q, 24) {
-                    Some((a, c)) if c != a => {
-                        let ang = angle(c.0 - a.0, c.1 - a.1);
-                        run = match run {
-                            Some((s0, e, a0))
-                                if e == a
-                                    && (ang.wrapping_sub(a0) as i16).unsigned_abs() < 3000 =>
-                            {
-                                Some((s0, c, a0))
-                            }
-                            _ => Some((a, c, ang)),
-                        };
-                        let (s0, e, _) = run.unwrap_or((a, c, ang));
-                        let l2 = (((e.0 - s0.0).pow(2) + (e.1 - s0.1).pow(2)) >> 4) as u16;
-                        let b = &mut best[usize::from(name)];
-                        if l2 > b.0 {
-                            *b = (
-                                l2,
-                                (s0.0 as i16, s0.1 as i16),
-                                (e.0 as i16, e.1 as i16),
-                                class - scene::CARRIER,
-                            );
-                        }
-                    }
-                    _ => run = None,
-                }
-            }
-            prev = Some(q);
-        }
-    }
     // the route over the streets
     if route.len() >= 2 {
         let w = (14 * v.k / 256).clamp(5, 12);
@@ -645,17 +585,77 @@ fn draw_dyn(s: &mut Dyn, sc: &Scene, v: &View, route: &[(i16, i16)], keep: &[(i3
             }
         }
     }
-    labels(s, sc, v, keep);
+    if !unsafe { OVER } {
+        begin();
+        labels_dyn(s, sc, v, keep);
+    }
 }
 
-fn labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
-    let mut boxes = Boxes {
-        b: [(0, 0, 0, 0); MAX_BOXES],
-        n: 0,
-    };
-    let k = keep.len().min(8);
-    boxes.b[..k].copy_from_slice(&keep[..k]);
-    boxes.n = k;
+/// A street's name along the straight run s0 → e (frame metres): about every REPEAT along it, each in the middle of
+/// its share (or slid along it to a clear spot), all fixed on the map.
+fn street_name(s: &mut Dyn, v: &View, keep: &[Box4], t: &str, s0: (i32, i32), e: (i32, i32)) {
+    let (dx, dy) = (e.0 - s0.0, e.1 - s0.1);
+    let (ax, ay) = (dx.abs(), dy.abs());
+    // metres (within 7%), then panel px
+    let m = (ax.max(ay) + ax.min(ay) * 3 / 8).max(1);
+    let len = m * v.k / 256;
+    let w = small_width(t);
+    if len < w + 12 {
+        return;
+    }
+    let n = ((len - w) / REPEAT + 1).min(len / (w + 12));
+    let h = hash(t);
+    for i in 0..n {
+        let c = (s0.0 + dx * (2 * i + 1) / (2 * n), s0.1 + dy * (2 * i + 1) / (2 * n));
+        let p = v.px(c);
+        let (placed, np) = unsafe { (&mut crate::ram::ram().draw.placed, &mut *core::ptr::addr_of_mut!(N_PLACED)) };
+        if !near_panel(p)
+            || placed[..*np]
+                .iter()
+                .any(|&(ph, x, y)| ph == h && (i32::from(x) - p.0).abs() + (i32::from(y) - p.1).abs() < APART)
+        {
+            continue;
+        }
+        // the run's way on the panel
+        let q = v.px((c.0 + dx * 1024 / m, c.1 + dy * 1024 / m));
+        let ang = angle(q.0 - p.0, q.1 - p.1);
+        let (co, si) = (cos(ang), sin(ang));
+        let slack = (len / n - w) / 2 - 4;
+        for off in [0, slack / 2, -slack / 2, slack, -slack] {
+            let mx = p.0 + (off * co >> 14);
+            let my = p.1 + (off * si >> 14);
+            // the text as a row of small squares along its line
+            let k = (w / 16 + 1).min(16) as usize;
+            let mut bs = [(0, 0, 0, 0); 16];
+            for (j, bx) in bs[..k].iter_mut().enumerate() {
+                let d = -w / 2 + (j as i32 * w) / (k as i32 - 1).max(1);
+                let (x, y) = (mx + (d * co >> 14), my + (d * si >> 14));
+                *bx = (x - 9, y - 9, x + 9, y + 9);
+            }
+            if take(&bs[..k]) {
+                if seen(keep, &bs[..k]) {
+                    text_along(s, mx, my, t, ang, STREET_TEXT);
+                }
+                if *np < MAX_PLACED {
+                    placed[*np] = (h, p.0 as i16, p.1 as i16);
+                    *np += 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The map's labels over what `draw` drew: area and water names, street names along their streets, places of
+/// interest. Offline Maps calls it for each cell after all are drawn (`begin` first); `draw` does for the others.
+#[allow(dead_code)]
+pub fn labels(s: &mut impl Surface, sc: &Scene, v: &View, keep: &[Box4]) {
+    let mut d: &mut dyn Surface = s;
+    labels_dyn(&mut d, sc, v, keep)
+}
+
+fn labels_dyn(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
+    *pins().1 = 0;
     // places (suburbs) when zoomed out, water names
     for r in sc.recs() {
         if let Rec::Label {
@@ -667,7 +667,8 @@ fn labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
             }
             let p = v.px((x, y));
             let w = font::width(text);
-            if boxes.take(p.0 - w / 2 - 4, p.1 - 4, p.0 + w / 2 + 4, p.1 + 26) {
+            let b = [(p.0 - w / 2 - 4, p.1 - 4, p.0 + w / 2 + 4, p.1 + 26)];
+            if near_panel(p) && take(&b) && seen(keep, &b) {
                 let c = if class == scene::WATER_NAME {
                     WATER_TEXT
                 } else {
@@ -677,51 +678,9 @@ fn labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
             }
         }
     }
-    // street names along their streets, from the longest piece (best() holds only those this zoom names)
-    {
-        let best = best();
-        // main roads' names first
-        for class in scene::MOTORWAY..=scene::PATH {
-            for i in 0..sc.n_names.min(scene::MAX_NAMES) {
-                let (l2, a, b, c) = best[i];
-                let l2 = i32::from(l2) << 4;
-                if c != class || l2 == 0 {
-                    continue;
-                }
-                let Some(t) = sc.name(i as u8) else { continue };
-                let w = small_width(t);
-                if l2 < (w + 10) * (w + 10) {
-                    continue;
-                }
-                let (a, b) = (
-                    (i32::from(a.0), i32::from(a.1)),
-                    (i32::from(b.0), i32::from(b.1)),
-                );
-                let ang = angle(b.0 - a.0, b.1 - a.1);
-                let (co, si) = (cos(ang), sin(ang));
-                // the middle of the run, or slid along it to a clear spot
-                let slack = isqrt(l2) / 2 - w / 2 - 4;
-                for off in [0, slack / 2, -slack / 2, slack, -slack] {
-                    let mx = (a.0 + b.0) / 2 + (off * co >> 14);
-                    let my = (a.1 + b.1) / 2 + (off * si >> 14);
-                    // the text as a row of small squares along its line
-                    let n = (w / 16 + 1).min(16) as usize;
-                    let mut bs = [(0, 0, 0, 0); 16];
-                    for (k, bx) in bs[..n].iter_mut().enumerate() {
-                        let d = -w / 2 + (k as i32 * w) / (n as i32 - 1).max(1);
-                        let (x, y) = (mx + (d * co >> 14), my + (d * si >> 14));
-                        *bx = (x - 9, y - 9, x + 9, y + 9);
-                    }
-                    if boxes.take_all(&bs[..n]) {
-                        text_along(s, mx, my, t, ang, STREET_TEXT);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    // places of interest: a pin coloured by kind, the name beside it in that colour; the searched places first and
-    // at any zoom, the others from close enough
+    // places of interest: a pin coloured by kind, the name to its right in that colour; the searched places first
+    // and at any zoom, the others from close enough; before the street names (a name slides along its street to
+    // clear a pin, a pin can't move)
     let mut shown = 0;
     for searched in [true, false] {
         if !searched && (v.k < 80 || !unsafe { POIS }) {
@@ -738,26 +697,56 @@ fn labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
                 if (usize::from(kind) == KINDS.len() - 1) != searched {
                     continue;
                 }
-                if shown == 10 + 6 * usize::from(searched) || shown == MAX_PINS {
-                    break;
-                }
                 let p = v.px((x, y));
                 let w = font::width(text).min(150);
-                let right = p.0 + 12 + w < area_drawn() - 26;
-                let (x0, x1) = if right {
-                    (p.0 - 9, p.0 + 12 + w)
-                } else {
-                    (p.0 - 12 - w, p.0 + 9)
-                };
-                if boxes.take(x0, p.1 - 24, x1, p.1 + 2) {
+                let b = [(p.0 - 12, p.1 - 27, p.0 + 15 + w, p.1 + 5)];
+                if near_panel(p) && take(&b) && seen(keep, &b) {
                     let c = KINDS[usize::from(kind).min(KINDS.len() - 1)];
                     pin_dyn(s, p.0, p.1, c);
-                    let tx = if right { p.0 + 12 } else { p.0 - 12 - w };
-                    font::fitted(s, tx, p.1 - 20, text, 150, c.rgb565());
-                    pins().0[shown] = ((p.0 as i16, p.1 as i16), (x, y));
-                    shown += 1;
-                    *pins().1 = shown;
+                    font::fitted(s, p.0 + 12, p.1 - 20, text, 150, c.rgb565());
+                    if shown < MAX_PINS {
+                        pins().0[shown] = ((p.0 as i16, p.1 as i16), (x, y));
+                        shown += 1;
+                        *pins().1 = shown;
+                    }
                 }
+            }
+        }
+    }
+    // street names along their streets (the name lines, as the zoom shows their street), main roads' first: each
+    // straight run of a street (within ~16° of its first piece) carries its name
+    for class in scene::MOTORWAY..=scene::PATH {
+        if !shows_line(class, v.k) || !shows_name(class, v.k) {
+            continue;
+        }
+        for r in sc.recs() {
+            let Rec::Line { class: lc, name, pts } = r else {
+                continue;
+            };
+            let Some(t) = sc.name(name).filter(|_| lc == class + scene::CARRIER) else {
+                continue;
+            };
+            let mut prev: Option<(i32, i32)> = None;
+            let mut run: Option<((i32, i32), (i32, i32), u16)> = None;
+            for p in pts {
+                if let Some(o) = prev.filter(|&o| o != p) {
+                    let ang = angle(p.0 - o.0, p.1 - o.1);
+                    run = match run {
+                        Some((s0, _, a0)) if (ang.wrapping_sub(a0) as i16).unsigned_abs() < 3000 => {
+                            Some((s0, p, a0))
+                        }
+                        _ => {
+                            if let Some((s0, e, _)) = run {
+                                street_name(s, v, keep, t, s0, e);
+                            }
+                            Some((o, p, ang))
+                        }
+                    };
+                }
+                prev = Some(p);
+            }
+            if let Some((s0, e, _)) = run {
+                street_name(s, v, keep, t, s0, e);
             }
         }
     }

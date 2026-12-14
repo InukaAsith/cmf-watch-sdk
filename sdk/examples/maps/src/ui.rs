@@ -63,12 +63,12 @@ const B_FIND: (i32, i32, i32) = (99, 367, 27);
 const GPS_HOLD_MS: u32 = 800;
 /// Panel boxes the buttons and the banner take: no names drawn under them.
 const KEEP: [(i32, i32, i32, i32); 6] = [
-    (72, 340, 54, 54),
-    (157, 390, 54, 54),
-    (255, 390, 54, 54),
-    (340, 340, 54, 54),
-    (14, C - 26, 52, 52),
-    (C - 150, 16, 300, 80),
+    (72, 340, 126, 394),
+    (157, 390, 211, 444),
+    (255, 390, 309, 444),
+    (340, 340, 394, 394),
+    (14, C - 26, 66, C + 26),
+    (C - 150, 16, C + 150, 96),
 ];
 const DRAG: i32 = 14;
 const HOLD_MS: u32 = 600;
@@ -301,7 +301,7 @@ pub fn place_at(x: i32, y: i32) -> Option<find::Hit> {
     for (h, (px, py)) in &places[..n] {
         let (px, py) = (i32::from(*px), i32::from(*py));
         let w = font::width(h.name()).min(150);
-        let (x0, x1) = if px + 12 + w < render::area_drawn() - 26 { (px - 16, px + 16 + w) } else { (px - 16 - w, px + 16) };
+        let (x0, x1) = (px - 16, px + 16 + w);
         let on_name = (x0..x1).contains(&x) && (py - 34..py + 8).contains(&y);
         let d = (x - px).pow(2) + (y - py + 13).pow(2);
         if (on_name || d < 34 * 34) && best.is_none_or(|(b, _)| d < b) {
@@ -548,7 +548,13 @@ impl Ui {
         }
         let mut name = [0u8; 20];
         unsafe { *core::ptr::addr_of_mut!(N_SHOWN) = 0 };
+        // the cells' ground, water, parks and roads; then their names together, the finest level's first (placed
+        // once over all the cells, as Maps places its own: fixed on the map, not torn at a cell's edge)
+        render::draw_over(true);
+        render::begin();
+        for pass in 0..2 {
         for li in first..=l {
+            let li = if pass == 0 { li } else { l + first - li };
             let lv = p.levels[li];
             let (cols, rows) = lv.cells(v.at, half);
             for r in rows.clone() {
@@ -577,19 +583,23 @@ impl Ui {
                     if scene().total == 0 {
                         continue;
                     }
+                    if pass == 1 {
+                        render::labels(&mut s, scene(), v, &KEEP);
+                        keep_pins();
+                        continue;
+                    }
                     if li > first && v.heading == 0 {
                         // over the coarser level: its own ground first (the cells are squares, north up)
                         let (x0, y0) = v.px(lv.corner(c, r));
                         let (x1, y1) = v.px(lv.corner(c + 1, r + 1));
                         Surface::rect(&mut s, x0.max(0), y1.max(0), (x1.min(aw) - x0.max(0)).max(0), (y0.min(ah) - y1.max(0)).max(0), BG.rgb565());
                     }
-                    render::draw_over(true);
                     render::draw(&mut s, scene(), v, &[], &KEEP);
-                    render::draw_over(false);
-                    keep_pins();
                 }
             }
         }
+        }
+        render::draw_over(false);
     }
 
     /// No map: a dot every 100 m (so a pan still shows movement).
