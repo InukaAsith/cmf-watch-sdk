@@ -46,6 +46,17 @@ impl Surface for &cmf_wp2_app::Api {
     }
 }
 
+/// A surface behind a reference: one copy of a big drawing (a map) for every kind of surface (`&mut dyn Surface`).
+impl<T: Surface + ?Sized> Surface for &mut T {
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
+        (**self).rect(x, y, w, h, c)
+    }
+
+    fn text(&mut self, x: i32, y: i32, s: &str, c: u16) {
+        (**self).text(x, y, s, c)
+    }
+}
+
 /// A 466×466 RGB565 buffer that draws like the loader (same clipping, same font). `rects` counts rect calls.
 pub struct Fb<'a> {
     pub px: &'a mut [u16],

@@ -74,6 +74,12 @@ pub fn width(s: &str) -> i32 {
 
 /// Draws `s` from `x`; returns the x after it.
 pub fn draw(sf: &mut impl Surface, x: i32, y: i32, s: &str, c: u16) -> i32 {
+    let mut d: &mut dyn Surface = sf;
+    draw_dyn(&mut d, x, y, s, c)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn draw_dyn(sf: &mut &mut dyn Surface, x: i32, y: i32, s: &str, c: u16) -> i32 {
     let mut x = x;
     for ch in s.chars() {
         let cp = ch as u32;

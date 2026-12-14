@@ -637,27 +637,41 @@ pub fn touch_moves(buf: &[u8]) -> Option<bool> {
     }
 }
 
-/// FRAMES record (op 0x1E, handle 0, payload `[on]`), alone in a batch: the app draws into a back buffer the UI
-/// thread copies to the panel's at each present (1), or straight into the panel's (0, as every app starts). On an
-/// older loader op 0x1E is `Malformed` (-22).
-pub fn frames(buf: &[u8]) -> Option<bool> {
+/// FRAMES record (op 0x1E, handle 0, payload `[mode]`), alone in a batch: the app draws into a back buffer the UI
+/// thread copies to the panel's at each present ([`FRAMES_COPY`]), straight into the panel's ([`FRAMES_OFF`], as
+/// every app starts), or into a back buffer the UI thread shows in place of the panel's at each present, the old one
+/// becoming the back buffer ([`FRAMES_FLIP`]: the app draws every pixel of each frame; the answer is the back
+/// buffer's address, asked again after each present). On an older loader op 0x1E is `Malformed` (-22), and so is
+/// mode 2 on loaders before flips.
+pub fn frames(buf: &[u8]) -> Option<u8> {
     match *buf {
-        [0x1E, 1, 0, 0, on @ (0 | 1)] => Some(on == 1),
+        [0x1E, 1, 0, 0, mode @ (FRAMES_OFF | FRAMES_COPY | FRAMES_FLIP)] => Some(mode),
         _ => None,
     }
 }
+
+pub const FRAMES_OFF: u8 = 0;
+pub const FRAMES_COPY: u8 = 1;
+pub const FRAMES_FLIP: u8 = 2;
 
 /// MEM record (op 0x1F, handle 0, payload `size: u32` LE), alone in a batch (docs/abi-1.4.md, "App memory"): a block
 /// of RAM for the app from the RES heap, at most [`MEM_MAX`] bytes, 8-aligned, its contents unset → its address (a
 /// positive i32), or `E_NOMEM` (-12) when the heap could not spare it. One block an app: asking again gives the old
 /// one back first; size 0 only gives it back. The loader frees it when the app ends. On an older loader op 0x1F is
 /// `Malformed` (-22).
-pub fn mem(buf: &[u8]) -> Option<u32> {
+///
+/// With a fifth payload byte, `[size: u32, slot]`, the app holds up to [`MEM_SLOTS`] blocks, one a slot (the four-byte
+/// record is slot 0); a loader before slots answers it `Malformed` (-22).
+pub fn mem(buf: &[u8]) -> Option<(u8, u32)> {
     match *buf {
-        [0x1F, 4, 0, 0, a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])),
+        [0x1F, 4, 0, 0, a, b, c, d] => Some((0, u32::from_le_bytes([a, b, c, d]))),
+        [0x1F, 5, 0, 0, a, b, c, d, slot] if usize::from(slot) < MEM_SLOTS => Some((slot, u32::from_le_bytes([a, b, c, d]))),
         _ => None,
     }
 }
+
+/// MEM blocks an app may hold at once.
+pub const MEM_SLOTS: usize = 2;
 
 /// The most one app's MEM block takes.
 pub const MEM_MAX: u32 = 1024 * 1024;
@@ -999,12 +1013,15 @@ mod tests {
         assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 0]), Some(false));
         assert_eq!(touch_moves(&[0x1D, 1, 0, 0, 3]), None);
         assert_eq!(touch_moves(&[0x1C, 1, 0, 0, 1]), None);
-        assert_eq!(frames(&[0x1E, 1, 0, 0, 1]), Some(true));
-        assert_eq!(frames(&[0x1E, 1, 0, 0, 0]), Some(false));
-        assert_eq!(frames(&[0x1E, 1, 0, 0, 2]), None);
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 1]), Some(FRAMES_COPY));
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 0]), Some(FRAMES_OFF));
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 2]), Some(FRAMES_FLIP));
+        assert_eq!(frames(&[0x1E, 1, 0, 0, 3]), None);
         assert_eq!(frames(&[0x1D, 1, 0, 0, 1]), None);
-        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 4, 0]), Some(256 * 1024));
-        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 0, 0]), Some(0));
+        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 4, 0]), Some((0, 256 * 1024)));
+        assert_eq!(mem(&[0x1F, 4, 0, 0, 0, 0, 0, 0]), Some((0, 0)));
+        assert_eq!(mem(&[0x1F, 5, 0, 0, 0, 0, 4, 0, 1]), Some((1, 256 * 1024)));
+        assert_eq!(mem(&[0x1F, 5, 0, 0, 0, 0, 4, 0, 2]), None, "no third slot");
         assert_eq!(mem(&[0x1F, 3, 0, 0, 0, 0, 4]), None);
         assert_eq!(mem(&[0x1E, 4, 0, 0, 0, 0, 4, 0]), None);
         assert!(mem_ok(512 * 1024, 4 << 20));

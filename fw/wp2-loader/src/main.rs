@@ -142,6 +142,11 @@ mod view {
                 key(data);
                 0
             }
+            // a flip present() asked for (ui.rs), sooner than the next tick
+            ui::SWAP_MSG => {
+                ui::on_swap_msg();
+                0
+            }
             DELETE => {
                 app::stop_app();
                 hold_face(false);
@@ -399,6 +404,7 @@ mod view {
             restore(row);
         }
         // (a back buffer's frame: copied to the panel's now, before LVGL draws from it)
+        ui::take_swap();
         let copied = ui::take_copy();
         ui::flush(wp2_core::gfx::merge(ui::PUBLISHED.swap(wp2_core::gfx::EMPTY, Ordering::Acquire), copied));
     }

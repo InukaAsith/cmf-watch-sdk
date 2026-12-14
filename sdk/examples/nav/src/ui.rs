@@ -5,6 +5,7 @@
 
 use crate::state::{Effect, Nav};
 use crate::view::{self, ZOOMS};
+use crate::canvas::{self, Canvas};
 use crate::render::{self, View};
 use crate::scene::{Ev, Scene};
 use crate::start::{Screen, Start, Tap};
@@ -44,6 +45,10 @@ fn nav() -> &'static mut Nav {
 
 struct Ui {
     api: &'static Api,
+    /// the map drawn once, its window copied to each frame (atlas canvas.rs); None: drawn every frame as before
+    canvas: Option<Canvas>,
+    /// the loader flips whole frames (the map view with a canvas); else they are copied
+    flipping: bool,
     map: bool,
     zoom: usize,
     motor: Motor,
@@ -85,12 +90,14 @@ const FRAME_MS: u32 = 80;
 
 fn main(api: &'static Api) -> i32 {
     cmf_wp2_ui::logo::load(app_icon_bytes());
-    let mut ui = Ui { api, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false, at: None, grab: None, lifted: 0 };
+    let mut ui = Ui { api, canvas: None, flipping: false, map: false, zoom: 2, motor: Motor::new(api), drawn: Drawn::Other, shown_at: 0, due: false, start: Start::new(), armed: false, map_id: 0, map_asked: None, map_up: false, at: None, grab: None, lifted: 0 };
     // the button is ours: back from the keyboard or the list (else the loader stops the app a second later)
     api.own_back(true);
     // the map view moves under the finger, a whole frame at a time (no flicker)
     api.touch_moves(true);
     let _ = api.whole_frames(true);
+    // the map view drawn once into a canvas, its window flipped to the panel: a drag copies rows, no drawing
+    ui.canvas = Canvas::new(api);
     api.keep_screen_on(true);
     ui.draw();
     let _ = api.send(b"R");
@@ -236,8 +243,13 @@ fn main(api: &'static Api) -> i32 {
                     ui.ended();
                 } else {
                     ui.armed = true;
-                    ui.draw_x();
-                    ui.shown();
+                    if ui.flipping {
+                        // the frame behind is two old: all of it again
+                        ui.draw();
+                    } else {
+                        ui.draw_x();
+                        ui.shown();
+                    }
                 }
             }
             TOUCH_DOWN => {
@@ -271,7 +283,17 @@ fn main(api: &'static Api) -> i32 {
                     }
                 }
             }
-            TOUCH_UP => (ui.grab, ui.lifted) = (None, api.now()),
+            TOUCH_UP => {
+                // a drag ended: the canvas round the map's new middle, now the finger is off (the next drag never
+                // waits for a drawing)
+                if ui.grab.take().is_some() {
+                    if let Some(cv) = ui.canvas.as_mut() {
+                        cv.settle();
+                    }
+                    ui.draw();
+                }
+                ui.lifted = api.now();
+            }
             // the watch turns some finger drags into crown steps: none while a finger is on the screen or just lifted
             CROWN if ui.grab.is_some() || api.now().wrapping_sub(ui.lifted) < 300 => {}
             CROWN if ui.map => {
@@ -364,6 +386,7 @@ impl Ui {
         };
         if !matches!(now, Drawn::Map(..)) {
             self.map_up = false;
+            self.flip(false);
         } else {
             self.want_map();
             let sc = scene();
@@ -371,15 +394,41 @@ impl Ui {
                 // Maps' streets under the route and the marks; while the next map comes in, the old one stays and
                 // only the marks are drawn again
                 let (me, mid) = (n.pos, self.mid());
-                if sc.active && sc.done {
-                    let v = View {
-                        at: (i32::from(mid.0), i32::from(mid.1)),
-                        screen: (C, view::ME_Y),
-                        k: ZOOMS[self.zoom],
-                        heading: n.heading,
-                    };
-                    render::draw(self.api, sc, &v, &n.pts[..n.n_pts], &KEEP);
-                    self.map_up = true;
+                let v = View {
+                    at: (i32::from(mid.0), i32::from(mid.1)),
+                    screen: (C, view::ME_Y),
+                    k: ZOOMS[self.zoom],
+                    heading: n.heading,
+                };
+                let frame = self.flip(true);
+                match (self.canvas.as_mut(), frame) {
+                    // flipped: every frame whole, the streets copied from the canvas (drawn again when they change)
+                    (Some(cv), Some(frame)) => {
+                        if sc.active && sc.done {
+                            let pts = &n.pts[..n.n_pts];
+                            let ends = |i: usize| pts.get(i).map_or(0, |p| (p.0 as u16 as u32) << 16 | p.1 as u16 as u32);
+                            let key = canvas::Key {
+                                k: v.k,
+                                heading: v.heading,
+                                stamp: canvas::stamp(&[u32::from(sc.id), sc.progress(), pts.len() as u32, ends(0), ends(pts.len().wrapping_sub(1))]),
+                            };
+                            cv.show(frame, key, &v, |p, d| {
+                                let (mx, my) = (d.screen.0 - v.screen.0, d.screen.1 - v.screen.1);
+                                let kept = KEEP.map(|(x0, y0, x1, y1)| (x0 + mx, y0 + my, x1 + mx, y1 + my));
+                                render::draw(p, sc, d, pts, &kept);
+                            });
+                            self.map_up = true;
+                        } else if !cv.show_kept(frame, &v) {
+                            Surface::rect(&mut s, 0, 0, 466, 466, render::BG.rgb565());
+                        }
+                    }
+                    _ => {
+                        if sc.active && sc.done {
+                            render::set_origin(0, 0);
+                            render::draw(&mut s, sc, &v, &n.pts[..n.n_pts], &KEEP);
+                            self.map_up = true;
+                        }
+                    }
                 }
                 n.pos = mid;
                 view::overlay_me(self.api, n, ZOOMS[self.zoom], me);
@@ -410,6 +459,8 @@ impl Ui {
             _ => {}
         }
         self.drawn = now;
+        // no streets: the line alone, wiped and drawn again over what is there (copied frames)
+        self.flip(false);
         Surface::rect(&mut s, 0, 0, 466, 466, 0);
         if !n.active {
             self.start.draw(self.api);
@@ -518,6 +569,21 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// Flipped frames (`on`, with a canvas): this frame's buffer. Else copied frames, which keep what is under a
+    /// partial redraw.
+    fn flip(&mut self, on: bool) -> Option<&'static mut [u16]> {
+        let frame = if on && self.canvas.is_some() { self.api.flip_frame() } else { None };
+        if on && frame.is_none() {
+            // a loader before flips: drawn every frame, as before
+            self.canvas = None;
+        }
+        if frame.is_none() && self.flipping {
+            let _ = self.api.whole_frames(true);
+        }
+        self.flipping = frame.is_some();
+        frame
     }
 
     fn shown(&mut self) {

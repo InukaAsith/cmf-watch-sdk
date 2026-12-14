@@ -239,11 +239,23 @@ pub fn radial_n<const N: usize>(s: &mut impl Surface, cx: i32, cy: i32, bands: &
 
 /// Antialiased filled disc of radius `r` (edge blended over `bg`).
 pub fn disc(s: &mut impl Surface, cx: i32, cy: i32, r: i32, c: Rgb, bg: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    disc_dyn(&mut d, cx, cy, r, c, bg)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn disc_dyn(s: &mut &mut dyn Surface, cx: i32, cy: i32, r: i32, c: Rgb, bg: Rgb) {
     radial_n::<1>(s, cx, cy, &[Band { r, paint: Paint::Solid(c), soft: 1 }], None, |_, _| bg);
 }
 
 /// Antialiased ring between radii `r0` and `r1`; the hole is not touched.
 pub fn ring(s: &mut impl Surface, cx: i32, cy: i32, r0: i32, r1: i32, c: Rgb, bg: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    ring_dyn(&mut d, cx, cy, r0, r1, c, bg)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn ring_dyn(s: &mut &mut dyn Surface, cx: i32, cy: i32, r0: i32, r1: i32, c: Rgb, bg: Rgb) {
     let bands = [Band { r: r0, paint: Paint::Skip, soft: 1 }, Band { r: r1, paint: Paint::Solid(c), soft: 1 }];
     radial_n::<2>(s, cx, cy, &bands, None, |_, _| bg);
 }
@@ -289,6 +301,12 @@ pub fn stroke(s: &mut impl Surface, ox: i32, oy: i32, ux: i32, uy: i32, r0: i32,
 /// Antialiased line `w` px wide between two points, butt ends.
 #[allow(clippy::too_many_arguments)]
 pub fn line(s: &mut impl Surface, x0: i32, y0: i32, x1: i32, y1: i32, w: i32, c: Rgb, bg: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    line_dyn(&mut d, x0, y0, x1, y1, w, c, bg)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn line_dyn(s: &mut &mut dyn Surface, x0: i32, y0: i32, x1: i32, y1: i32, w: i32, c: Rgb, bg: Rgb) {
     let (dx, dy) = (x1 - x0, y1 - y0);
     // length in 1/16 px, so the direction is a unit vector to Q14 precision
     let len = isqrt(256 * (dx * dx + dy * dy));
@@ -305,6 +323,12 @@ const STEPS: i32 = 8;
 /// `off`: also paint the rest of the ring in this colour (a progress track), in the same pass.
 #[allow(clippy::too_many_arguments)]
 pub fn arc(s: &mut impl Surface, cx: i32, cy: i32, r0: i32, r1: i32, start: u16, sweep: u32, on: Rgb, off: Option<Rgb>, bg: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    arc_dyn(&mut d, cx, cy, r0, r1, start, sweep, on, off, bg)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn arc_dyn(s: &mut &mut dyn Surface, cx: i32, cy: i32, r0: i32, r1: i32, start: u16, sweep: u32, on: Rgb, off: Option<Rgb>, bg: Rgb) {
     let full = sweep >= 65536;
     let (u0, u1) = ((cos(start), sin(start)), {
         let a = start.wrapping_add(sweep.min(65535) as u16);
@@ -349,6 +373,12 @@ pub fn arc(s: &mut impl Surface, cx: i32, cy: i32, r0: i32, r1: i32, start: u16,
 /// outside the shape are not touched; the straight middle rows are one rect.
 #[allow(clippy::too_many_arguments)]
 pub fn rrect(s: &mut impl Surface, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, bg: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    rrect_dyn(&mut d, x, y, w, h, r, c, bg)
+}
+
+// one body for every surface (the generic fn above is a few instructions each)
+fn rrect_dyn(s: &mut &mut dyn Surface, x: i32, y: i32, w: i32, h: i32, r: i32, c: Rgb, bg: Rgb) {
     if w <= 0 || h <= 0 {
         return;
     }

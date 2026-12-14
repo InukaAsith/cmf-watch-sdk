@@ -3,7 +3,6 @@
 //! zoom: nothing comes from the phone for a move.
 
 use crate::scene::{self, Rec, Scene};
-use cmf_wp2_app::Api;
 use cmf_wp2_ui::Surface;
 use cmf_wp2_ui::color::{Rgb, rgb565};
 use cmf_wp2_ui::draw::{disc, line};
@@ -89,10 +88,60 @@ impl View {
     }
 }
 
-/// The part of a→b inside the panel grown by `m` (Liang–Barsky); None if it misses. Keeps lines short enough
+/// What the drawing fills: the panel (466 × 466, round), or a canvas bigger than it (canvas.rs) while one is drawn.
+static mut AREA: (i32, i32) = (466, 466);
+
+/// The size drawn into now: (466, 466), or a canvas's while one is drawn.
+pub fn area() -> (i32, i32) {
+    unsafe { AREA }
+}
+
+/// The right edge of the panel's square where the pins were last drawn: 466, or its place in the canvas.
+static mut DRAWN_SIDE: i32 = 466;
+
+pub fn area_drawn() -> i32 {
+    unsafe { DRAWN_SIDE }
+}
+
+/// Draws into a `w` × `h` canvas from here, (466, 466) back to the panel. Names go only where the panel lies in it
+/// at the view's own place (centred): the same names, in the same places, as drawn on the panel itself.
+pub fn set_area(w: i32, h: i32) {
+    unsafe {
+        AREA = (w, h);
+        LABELS = ((w - 466) / 2, (h - 466) / 2);
+    }
+}
+
+/// Where the panel lies in the area for the names (its top left).
+static mut LABELS: (i32, i32) = (0, 0);
+
+pub fn origin() -> (i32, i32) {
+    unsafe { ORIGIN }
+}
+
+/// Where the panel's window lies in the canvas the pins were drawn in (canvas.rs), for a tap on one.
+static mut ORIGIN: (i32, i32) = (0, 0);
+
+pub fn set_origin(x: i32, y: i32) {
+    unsafe { ORIGIN = (x, y) }
+}
+
+/// The part of a→b inside the area grown by `m` (Liang–Barsky); None if it misses. Keeps lines short enough
 /// for draw::line (its length² × 256 is an i32).
 fn clip(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))> {
-    let (lo, hi) = (i64::from(-m), i64::from(466 + m));
+    let (aw, ah) = area();
+    clip_at(a, b, -m, aw.max(ah) + m)
+}
+
+/// The part of a→b inside the panel's square for the names, shrunk by `m`.
+fn clip_names(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))> {
+    let (lx, ly) = unsafe { LABELS };
+    let (a, b) = ((a.0 - lx, a.1 - ly), (b.0 - lx, b.1 - ly));
+    clip_at(a, b, m, 466 - m).map(|(p, q)| ((p.0 + lx, p.1 + ly), (q.0 + lx, q.1 + ly)))
+}
+
+fn clip_at(a: (i32, i32), b: (i32, i32), lo: i32, hi: i32) -> Option<((i32, i32), (i32, i32))> {
+    let (lo, hi) = (i64::from(lo), i64::from(hi));
     let (x0, y0) = (i64::from(a.0), i64::from(a.1));
     let (dx, dy) = (i64::from(b.0) - x0, i64::from(b.1) - y0);
     // t in 1/65536
@@ -142,7 +191,8 @@ fn ratio(q: i64, p: i64) -> i64 {
 }
 
 fn on_panel(p: (i32, i32), m: i32) -> bool {
-    (-m..466 + m).contains(&p.0) && (-m..466 + m).contains(&p.1)
+    let (w, h) = area();
+    (-m..w + m).contains(&p.0) && (-m..h + m).contains(&p.1)
 }
 
 // --- areas: one scanline fill per ring
@@ -154,14 +204,15 @@ fn ring() -> &'static mut [(i16, i16); MAX_RING] {
     &mut crate::ram::ram().draw.ring
 }
 
-fn fill(s: &mut &'static Api, pts: &[(i16, i16)], c: u16) {
+fn fill(s: &mut Dyn, pts: &[(i16, i16)], c: u16) {
+    let (aw, ah) = area();
     let (mut y0, mut y1) = (i32::MAX, i32::MIN);
     for p in pts {
         y0 = y0.min(i32::from(p.1));
         y1 = y1.max(i32::from(p.1));
     }
     let mut xs = [0i32; 48];
-    for y in y0.max(0)..=y1.min(465) {
+    for y in y0.max(0)..=y1.min(ah - 1) {
         let mut n = 0;
         let mut j = pts.len() - 1;
         for i in 0..pts.len() {
@@ -183,7 +234,7 @@ fn fill(s: &mut &'static Api, pts: &[(i16, i16)], c: u16) {
             }
         }
         for pair in xs[..n].chunks_exact(2) {
-            let (x0, x1) = (pair[0].max(0), pair[1].min(466));
+            let (x0, x1) = (pair[0].max(0), pair[1].min(aw));
             if x1 > x0 {
                 Surface::rect(s, x0, y, x1 - x0, 1, c);
             }
@@ -228,7 +279,8 @@ fn small_width(t: &str) -> i32 {
 }
 
 /// `t` small, centred on (cx, cy), its baseline along `a` (turns, y down), never upside down.
-fn text_along(s: &mut &'static Api, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
+fn text_along(s: &mut Dyn, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
+    let (aw, ah) = area();
     let a = if (16384..49152).contains(&a) {
         a.wrapping_add(32768)
     } else {
@@ -244,9 +296,9 @@ fn text_along(s: &mut &'static Api, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
     );
     let ex = (hw * co.abs() + hh * si.abs()) >> 14;
     let ey = (hw * si.abs() + hh * co.abs()) >> 14;
-    for y in (cy - ey - 1).max(0)..=(cy + ey + 1).min(465) {
+    for y in (cy - ey - 1).max(0)..=(cy + ey + 1).min(ah - 1) {
         let mut run: Option<i32> = None;
-        for x in (cx - ex - 1).max(0)..=(cx + ex + 2).min(466) {
+        for x in (cx - ex - 1).max(0)..=(cx + ex + 2).min(aw) {
             let (dx, dy) = (x - cx, y - cy);
             // panel → font pixels: turned back, then grown 1.5×; a pixel is ink if any font pixel under it is
             let u = (((dx * co + dy * si) >> 14) + hw) * SHRINK.0 / SHRINK.1;
@@ -262,7 +314,7 @@ fn text_along(s: &mut &'static Api, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
             }
         }
         if let Some(x0) = run {
-            Surface::rect(s, x0, y, (cx + ex + 2).min(466) - x0, 1, c);
+            Surface::rect(s, x0, y, (cx + ex + 2).min(aw) - x0, 1, c);
         }
     }
 }
@@ -276,9 +328,10 @@ struct Boxes {
 }
 
 impl Boxes {
-    /// On the round panel and clear of the first `n` boxes.
+    /// On the round panel (on a canvas: inside it) and clear of the first `n` boxes.
     fn free(&self, n: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        let inside = |x: i32, y: i32| (x - 233) * (x - 233) + (y - 233) * (y - 233) < 222 * 222;
+        let (lx, ly) = unsafe { LABELS };
+        let inside = |x: i32, y: i32| (x - lx - 233) * (x - lx - 233) + (y - ly - 233) * (y - ly - 233) < 222 * 222;
         inside(x0, y0)
             && inside(x1, y0)
             && inside(x0, y1)
@@ -347,6 +400,10 @@ pub fn show_places(on: bool) {
     unsafe { POIS = on }
 }
 
+pub fn places_shown() -> bool {
+    unsafe { POIS }
+}
+
 /// Street names from this zoom in; main roads' (tertiary and up) at every zoom, so far out still says where.
 const NAMES_K: i32 = 80;
 
@@ -367,7 +424,7 @@ fn pins() -> (&'static mut [((i16, i16), (i32, i32)); MAX_PINS], &'static mut us
     }
 }
 
-/// The pins the last draw put up: (panel point, frame point).
+/// The pins the last draw put up: (point where drawn: panel, or canvas less [`set_origin`]'s, frame point).
 pub fn drawn_pins() -> &'static [((i16, i16), (i32, i32))] {
     let (p, n) = pins();
     &p[..*n]
@@ -376,6 +433,8 @@ pub fn drawn_pins() -> &'static [((i16, i16), (i32, i32))] {
 /// The pin drawn nearest a tap at (x, y), if one is near: its frame point and name.
 pub fn pin_at(sc: &'static Scene, x: i32, y: i32) -> Option<((i32, i32), &'static str)> {
     let (ps, n) = pins();
+    // a canvas's pins: the tap where it lies in the canvas
+    let (x, y) = unsafe { (x + ORIGIN.0, y + ORIGIN.1) };
     let mut near: Option<(i32, (i32, i32))> = None;
     for &((px, py), at) in &ps[..*n] {
         // the head is 13 px over the point
@@ -396,12 +455,17 @@ pub fn pin_at(sc: &'static Scene, x: i32, y: i32) -> Option<((i32, i32), &'stati
 }
 
 /// A small red pin, its point at (x, y).
-pub fn pin(s: &mut &'static Api, x: i32, y: i32) {
+pub fn pin(s: &mut impl Surface, x: i32, y: i32) {
     pin_in(s, x, y, RED);
 }
 
 /// A pin in `c`, its point at (x, y).
-pub fn pin_in(s: &mut &'static Api, x: i32, y: i32, c: Rgb) {
+pub fn pin_in(s: &mut impl Surface, x: i32, y: i32, c: Rgb) {
+    let mut d: &mut dyn Surface = s;
+    pin_dyn(&mut d, x, y, c)
+}
+
+fn pin_dyn(s: &mut Dyn, x: i32, y: i32, c: Rgb) {
     disc(s, x, y - 13, 8, c, BG);
     for k in 0..8 {
         Surface::rect(
@@ -427,15 +491,23 @@ pub fn draw_over(on: bool) {
 /// The map: fills the panel with it. `route`: frame points drawn on top of the streets.
 /// `keep`: panel boxes the screen's buttons take (no names under them).
 pub fn draw(
-    api: &'static Api,
+    s: &mut impl Surface,
     sc: &Scene,
     v: &View,
     route: &[(i16, i16)],
     keep: &[(i32, i32, i32, i32)],
 ) {
-    let mut s = api;
+    let mut d: &mut dyn Surface = s;
+    draw_dyn(&mut d, sc, v, route, keep)
+}
+
+/// One copy of the drawing whatever it draws into (the panel through the loader, a canvas).
+type Dyn<'a> = &'a mut dyn Surface;
+
+fn draw_dyn(s: &mut Dyn, sc: &Scene, v: &View, route: &[(i16, i16)], keep: &[(i32, i32, i32, i32)]) {
+    let (aw, ah) = area();
     if !unsafe { OVER } {
-        Surface::rect(&mut s, 0, 0, 466, 466, BG.rgb565());
+        Surface::rect(s, 0, 0, aw, ah, BG.rgb565());
     }
     // areas
     for r in sc.recs() {
@@ -452,9 +524,9 @@ pub fn draw(
                     n += 1;
                 }
             }
-            if n >= 3 && hi.0 >= 0 && lo.0 < 466 && hi.1 >= 0 && lo.1 < 466 {
+            if n >= 3 && hi.0 >= 0 && lo.0 < aw && hi.1 >= 0 && lo.1 < ah {
                 fill(
-                    &mut s,
+                    s,
                     &ring[..n],
                     if class == scene::WATER { WATER } else { PARK }.rgb565(),
                 );
@@ -465,6 +537,7 @@ pub fn draw(
     let best = best();
     *best = [(0, (0, 0), (0, 0), 0); scene::MAX_NAMES];
     *pins().1 = 0;
+    unsafe { DRAWN_SIDE = LABELS.0 + 466 };
     for class in ORDER {
         if !shows_line(class, v.k) {
             continue;
@@ -488,9 +561,9 @@ pub fn draw(
                 let q = v.px(p);
                 if let Some(o) = prev {
                     if let Some((a, b)) = clip(o, q, w + 2) {
-                        line(&mut s, a.0, a.1, b.0, b.1, w, c, BG);
+                        line(s, a.0, a.1, b.0, b.1, w, c, BG);
                         if w >= 7 && on_panel(q, 0) {
-                            disc(&mut s, q.0, q.1, w / 2 - 1, c, c);
+                            disc(s, q.0, q.1, w / 2 - 1, c, c);
                         }
                     }
                 }
@@ -518,7 +591,7 @@ pub fn draw(
         for p in pts {
             let q = v.px(p);
             if let Some(o) = prev {
-                match clip(o, q, -24) {
+                match clip_names(o, q, 24) {
                     Some((a, c)) if c != a => {
                         let ang = angle(c.0 - a.0, c.1 - a.1);
                         run = match run {
@@ -562,9 +635,9 @@ pub fn draw(
                 let q = v.px((i32::from(p.0), i32::from(p.1)));
                 if let Some(o) = prev {
                     if let Some((a, b)) = clip(o, q, ww + 2) {
-                        line(&mut s, a.0, a.1, b.0, b.1, ww, c, BG);
+                        line(s, a.0, a.1, b.0, b.1, ww, c, BG);
                         if on_panel(q, 0) {
-                            disc(&mut s, q.0, q.1, ww / 2 - 1, c, c);
+                            disc(s, q.0, q.1, ww / 2 - 1, c, c);
                         }
                     }
                 }
@@ -572,11 +645,10 @@ pub fn draw(
             }
         }
     }
-    labels(api, sc, v, keep);
+    labels(s, sc, v, keep);
 }
 
-fn labels(api: &'static Api, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
-    let mut s = api;
+fn labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]) {
     let mut boxes = Boxes {
         b: [(0, 0, 0, 0); MAX_BOXES],
         n: 0,
@@ -601,7 +673,7 @@ fn labels(api: &'static Api, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]
                 } else {
                     PLACE_TEXT
                 };
-                font::draw(&mut s, p.0 - w / 2, p.1, text, c);
+                font::draw(s, p.0 - w / 2, p.1, text, c);
             }
         }
     }
@@ -641,7 +713,7 @@ fn labels(api: &'static Api, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]
                         *bx = (x - 9, y - 9, x + 9, y + 9);
                     }
                     if boxes.take_all(&bs[..n]) {
-                        text_along(&mut s, mx, my, t, ang, STREET_TEXT);
+                        text_along(s, mx, my, t, ang, STREET_TEXT);
                         break;
                     }
                 }
@@ -671,7 +743,7 @@ fn labels(api: &'static Api, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]
                 }
                 let p = v.px((x, y));
                 let w = font::width(text).min(150);
-                let right = p.0 + 12 + w < 440;
+                let right = p.0 + 12 + w < area_drawn() - 26;
                 let (x0, x1) = if right {
                     (p.0 - 9, p.0 + 12 + w)
                 } else {
@@ -679,9 +751,9 @@ fn labels(api: &'static Api, sc: &Scene, v: &View, keep: &[(i32, i32, i32, i32)]
                 };
                 if boxes.take(x0, p.1 - 24, x1, p.1 + 2) {
                     let c = KINDS[usize::from(kind).min(KINDS.len() - 1)];
-                    pin_in(&mut s, p.0, p.1, c);
+                    pin_dyn(s, p.0, p.1, c);
                     let tx = if right { p.0 + 12 } else { p.0 - 12 - w };
-                    font::fitted(&mut s, tx, p.1 - 20, text, 150, c.rgb565());
+                    font::fitted(s, tx, p.1 - 20, text, 150, c.rgb565());
                     pins().0[shown] = ((p.0 as i16, p.1 as i16), (x, y));
                     shown += 1;
                     *pins().1 = shown;

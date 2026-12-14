@@ -452,7 +452,7 @@ impl Ui {
         let v = self.preview_view();
         Surface::rect(&mut s, 0, 0, 466, 466, BG.rgb565());
         if let Some(p) = self.pack {
-            self.draw_cells(&p, &v);
+            self.draw_cells(&mut s, &p, &v);
         }
         self.route_line(&v);
         let (x, y) = v.px(self.trip.to);
@@ -638,7 +638,7 @@ impl Ui {
         };
         Surface::rect(&mut s, 0, 0, 466, 466, BG.rgb565());
         if let Some(p) = self.pack {
-            self.draw_cells(&p, &v);
+            self.draw_cells(&mut s, &p, &v);
         }
         self.route_line(&v);
         let (x, y) = v.px(self.trip.to);

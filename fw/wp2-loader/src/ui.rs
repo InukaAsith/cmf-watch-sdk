@@ -1,9 +1,10 @@
 use core::ffi::c_void;
 use core::ptr::{addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use wp2_core::gfx::{self, Canvas, H, W};
 use wp2_core::heap::{self, FB};
 use wp2_core::layout::E_NOMEM;
+use wp2_core::lvcmd::{FRAMES_COPY, FRAMES_FLIP, FRAMES_OFF};
 use wp2_core::stock::*;
 
 // LV_COLOR_DEPTH 16, LV_COLOR_16_SWAP 0 (docs/recon.md)
@@ -33,6 +34,16 @@ static COPY: AtomicU32 = AtomicU32::new(gfx::EMPTY);
 /// how long present() waits for the copy (the UI thread may be held up: screen off)
 const COPY_WAIT_MS: u32 = 60;
 
+// FRAMES_FLIP: the back buffer is shown in place of the panel's at each present() and the panel's old one becomes the
+// back buffer: no copy, the app draws every pixel of a frame (the map apps). FLIP: the mode is on; SWAP: a present()
+// waits for the UI thread to swap. The UI thread swaps on its tick or, sooner, on the view message present() posts.
+static FLIP: AtomicBool = AtomicBool::new(false);
+static SWAP: AtomicBool = AtomicBool::new(false);
+// a view message (bit 7 set: the stock passes it to the view's callback, main.rs) that wakes the UI thread for a swap
+pub const SWAP_MSG: u32 = 0xFA;
+static VIEW_ID: AtomicU32 = AtomicU32::new(0);
+static SWAP_POSTED: AtomicBool = AtomicBool::new(false);
+
 // e2e counters (tests/test_demo_e2e.py): presents, flushes, flushed bytes, invalidated pixels
 #[repr(C)]
 pub struct FlushStats([AtomicU32; 4]);
@@ -55,14 +66,32 @@ struct ImgDsc {
 
 struct Ui {
     fb: *mut u8,
+    disp: Obj,
     scr: Obj,
     input: Option<Cb>,
     img: Obj,
     timer: *mut c_void,
-    dsc: ImgDsc,
+    // two image descriptors, the shown one left as it is while a flip installs the other (LVGL caches by descriptor)
+    dsc: [ImgDsc; 2],
+    front: usize,
 }
 
-static mut UI: Ui = Ui { fb: null_mut(), scr: null_mut(), input: None, img: null_mut(), timer: null_mut(), dsc: ImgDsc { header: 0, data_size: 0, data: null() } };
+const NO_DSC: ImgDsc = ImgDsc { header: 0, data_size: 0, data: null() };
+
+static mut UI: Ui = Ui {
+    fb: null_mut(),
+    disp: null_mut(),
+    scr: null_mut(),
+    input: None,
+    img: null_mut(),
+    timer: null_mut(),
+    dsc: [NO_DSC; 2],
+    front: 0,
+};
+
+fn image_dsc(data: *const u8) -> ImgDsc {
+    ImgDsc { header: CF_TRUE_COLOR | (W as u32) << 10 | (H as u32) << 21, data_size: FB_BYTES, data }
+}
 
 fn ui() -> &'static mut Ui {
     unsafe { &mut *addr_of_mut!(UI) }
@@ -79,16 +108,19 @@ pub fn preload(view_id: u32) -> i32 {
         return rc;
     }
     ui().fb = fb;
+    VIEW_ID.store(view_id, Ordering::Relaxed);
     rc
 }
 
 // returns the screen; the image starts hidden under the menu
 pub fn layout(data: *mut c_void, input: Cb, tick: Cb) -> Obj {
     let u = ui();
-    let scr = stock!(LV_DISP_GET_SCR_ACT, fn(*mut c_void) -> Obj)(unsafe { *(data as *const *mut c_void) });
-    u.dsc = ImgDsc { header: CF_TRUE_COLOR | (W as u32) << 10 | (H as u32) << 21, data_size: FB_BYTES, data: u.fb };
+    u.disp = unsafe { *(data as *const Obj) };
+    let scr = stock!(LV_DISP_GET_SCR_ACT, fn(Obj) -> Obj)(u.disp);
+    u.front = 0;
+    u.dsc[0] = image_dsc(u.fb);
     u.img = stock!(LV_IMG_CREATE, fn(Obj) -> Obj)(scr);
-    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc);
+    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc[0]);
     stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(u.img, FLAG_CLICKABLE | FLAG_HIDDEN);
     // a KNOB filter also registers the image as the display's knob object (crown events), docs/recon.md
     for filter in [PRESSED, PRESSING, RELEASED, KNOB] {
@@ -146,6 +178,7 @@ pub fn delete() {
     crate::status::detach();
     unsafe { heap::free(FB, u.fb) };
     u.fb = null_mut();
+    u.disp = null_mut();
     u.scr = null_mut();
     u.input = None;
     u.img = null_mut();
@@ -153,36 +186,56 @@ pub fn delete() {
 }
 
 pub fn invalidate() {
-    // UI thread: the app's latest frame first
-    copy_back(gfx::FULL);
+    // UI thread: the app's latest frame first (flipping, the panel's buffer is the latest: the back one is older)
+    if !FLIP.load(Ordering::Acquire) {
+        copy_back(gfx::FULL);
+    }
     flush(gfx::FULL);
 }
 
-/// App thread (FRAMES record): a back buffer on (`-12`: no memory for it, the app goes on drawing into the panel's)
-/// or off.
-pub fn frames(on: bool) -> i32 {
+/// App thread (FRAMES record): a back buffer copied at each present (`FRAMES_COPY`), flipped with the panel's
+/// (`FRAMES_FLIP`: answers the back buffer's address, asked again after each present), or none (`FRAMES_OFF`).
+/// `-12`: no memory for it, the app goes on drawing into the panel's.
+pub fn frames(mode: u8) -> i32 {
     let fb = ui().fb;
     if fb.is_null() {
         return E_NOMEM;
     }
-    if on {
-        if BACK.load(Ordering::Acquire).is_null() {
-            let b = heap::alloc(FB, FB_BYTES, 0x40);
-            if b.is_null() {
-                return E_NOMEM;
+    // a flip asked for is done first: the buffers are where the app last saw them
+    wait_swapped();
+    match mode {
+        FRAMES_COPY | FRAMES_FLIP => {
+            if BACK.load(Ordering::Acquire).is_null() {
+                let b = heap::alloc(FB, FB_BYTES, 0x40);
+                if b.is_null() {
+                    return E_NOMEM;
+                }
+                // what the panel shows, drawn on from here
+                unsafe { core::ptr::copy_nonoverlapping(fb, b, FB_BYTES as usize) };
+                BACK.store(b, Ordering::Release);
+            } else if mode == FRAMES_COPY && FLIP.load(Ordering::Acquire) {
+                // flipped till now: the back buffer is a frame behind, the copies need the latest under them
+                let b = BACK.load(Ordering::Acquire);
+                unsafe { core::ptr::copy_nonoverlapping(fb, b, FB_BYTES as usize) };
             }
-            // what the panel shows, drawn on from here
-            unsafe { core::ptr::copy_nonoverlapping(fb, b, FB_BYTES as usize) };
-            BACK.store(b, Ordering::Release);
+            FLIP.store(mode == FRAMES_FLIP, Ordering::Release);
+            if mode == FRAMES_FLIP {
+                return BACK.load(Ordering::Acquire) as i32;
+            }
         }
-    } else {
-        wait_copied();
-        let b = BACK.swap(null_mut(), Ordering::AcqRel);
-        if !b.is_null() {
-            // the panel's buffer gets the last frame
-            unsafe { core::ptr::copy_nonoverlapping(b, fb, FB_BYTES as usize) };
-            unsafe { heap::free(FB, b) };
-            mark(gfx::FULL);
+        _ => {
+            wait_copied();
+            let flipped = FLIP.swap(false, Ordering::AcqRel);
+            let b = BACK.swap(null_mut(), Ordering::AcqRel);
+            if !b.is_null() {
+                // the panel's buffer gets the last frame (flipping, it has it already)
+                if !flipped {
+                    unsafe { core::ptr::copy_nonoverlapping(b, ui().fb, FB_BYTES as usize) };
+                }
+                unsafe { heap::free(FB, b) };
+                mark(gfx::FULL);
+            }
+            debug_assert!(mode == FRAMES_OFF);
         }
     }
     0
@@ -191,22 +244,89 @@ pub fn frames(on: bool) -> i32 {
 /// The app stopped (UI thread, its thread gone): the back buffer freed.
 pub fn frames_stop() {
     COPY.store(gfx::EMPTY, Ordering::Release);
+    FLIP.store(false, Ordering::Release);
+    SWAP.store(false, Ordering::Release);
     let b = BACK.swap(null_mut(), Ordering::AcqRel);
     if !b.is_null() {
         unsafe { heap::free(FB, b) };
     }
 }
 
-/// App thread, present(): with a back buffer, `b` copied to the panel's by the UI thread before this returns
-/// (false: no back buffer, the caller publishes `b` itself).
+/// App thread, present(): with a back buffer, `b` copied to the panel's by the UI thread before this returns, or
+/// (flipping) the back buffer shown in its place (false: no back buffer, the caller publishes `b` itself).
 pub fn present_back(b: u32) -> bool {
     if BACK.load(Ordering::Acquire).is_null() {
         return false;
+    }
+    if FLIP.load(Ordering::Acquire) {
+        SWAP.store(true, Ordering::Release);
+        post_swap();
+        wait_swapped();
+        return true;
     }
     if b != gfx::EMPTY {
         let _ = COPY.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(gfx::merge(c, b)));
         wait_copied();
     }
+    true
+}
+
+/// Wakes the UI thread for the swap at once (else its next 10 ms tick does it). One message queued at most.
+fn post_swap() {
+    if !SWAP_POSTED.swap(true, Ordering::AcqRel) {
+        let rc = stock!(VIEW_POST_MESSAGE, fn(u32, u32, u32, u32) -> i32)(VIEW_ID.load(Ordering::Relaxed), SWAP_MSG, 0, 0);
+        if rc != 0 {
+            SWAP_POSTED.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// UI thread: the view message present() posted.
+pub fn on_swap_msg() {
+    SWAP_POSTED.store(false, Ordering::Release);
+    take_swap();
+}
+
+fn wait_swapped() {
+    let t = crate::app::millis();
+    while SWAP.load(Ordering::Acquire) && crate::app::millis().wrapping_sub(t) < COPY_WAIT_MS {
+        stock!(OS_SLEEP, fn(u32))(1);
+    }
+}
+
+/// UI thread: a flip present() asked for. The back buffer (written by the app's CPU) to PSRAM, the GPU done with the
+/// shown one, then the back buffer is the image's source and the old one the app's back buffer; the panel refreshed
+/// now. True if it flipped.
+pub fn take_swap() -> bool {
+    if !SWAP.load(Ordering::Acquire) {
+        return false;
+    }
+    let back = BACK.load(Ordering::Acquire);
+    let u = ui();
+    if back.is_null() || u.img.is_null() || u.fb.is_null() {
+        SWAP.store(false, Ordering::Release);
+        return false;
+    }
+    wp2_core::load::sync_psram(back, FB_BYTES);
+    // the GPU may still be reading the shown buffer for a refresh: the app must not draw into it before that ends
+    if stock!(VG_LITE_FINISH, fn() -> i32)() != 0 {
+        // not this tick: the next one tries again (present() waits at most COPY_WAIT_MS)
+        return false;
+    }
+    let old = core::mem::replace(&mut u.fb, back);
+    u.front ^= 1;
+    u.dsc[u.front] = image_dsc(back);
+    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc[u.front]);
+    let all = [0, 0, W as i32 - 1, H as i32 - 1];
+    stock!(LV_OBJ_INVALIDATE_AREA, fn(Obj, *const i32))(u.img, all.as_ptr());
+    BACK.store(old, Ordering::Release);
+    count(1, 1);
+    count(2, FB_BYTES);
+    count(3, (W * H) as u32);
+    if !u.disp.is_null() {
+        stock!(LV_REFR_NOW, fn(Obj))(u.disp);
+    }
+    SWAP.store(false, Ordering::Release);
     true
 }
 

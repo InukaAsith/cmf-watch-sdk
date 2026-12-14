@@ -28,4 +28,7 @@ mod scene;
 #[allow(dead_code)]
 mod render;
 #[cfg(any(target_os = "none", wp2_sim))]
+#[path = "../../atlas/src/canvas.rs"]
+mod canvas;
+#[cfg(any(target_os = "none", wp2_sim))]
 mod ram;

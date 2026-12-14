@@ -161,12 +161,12 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
         return 0;
     }
     // MEM: a block of RAM beyond the app's own (mem.rs)
-    if let Some(size) = lvcmd::mem(sl) {
-        return crate::mem::request(size);
+    if let Some((slot, size)) = lvcmd::mem(sl) {
+        return crate::mem::request(slot, size);
     }
-    // FRAMES: draws into a back buffer, whole frames to the panel (ui.rs)
-    if let Some(on) = lvcmd::frames(sl) {
-        return crate::ui::frames(on);
+    // FRAMES: draws into a back buffer, whole frames to the panel, copied or flipped (ui.rs)
+    if let Some(mode) = lvcmd::frames(sl) {
+        return crate::ui::frames(mode);
     }
     // SENSOR (heart rate, GPS) needs no LVGL: a canvas app sends it too, and it must not make the root
     if let Some((sensor, on)) = lvcmd::sensor(sl) {

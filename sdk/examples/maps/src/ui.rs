@@ -13,6 +13,7 @@ use crate::marks::{self, Marks};
 use crate::near::Near;
 use crate::pack::{cell_name, Pack};
 use crate::ram::{self, ram, ROUTE};
+use crate::canvas::{self, Canvas};
 use crate::render::{self, View, BG, ROUTE as BLUE};
 use crate::scene::Scene;
 use cmf_wp2_app::storage::{Clean, Cleaned};
@@ -26,7 +27,7 @@ use cmf_wp2_ui::text::int;
 use cmf_wp2_ui::{Surface, C};
 
 #[path = "find.rs"]
-mod find;
+pub mod find;
 use find::{Hit, HITS, QUERY};
 #[path = "trip.rs"]
 mod trip;
@@ -82,8 +83,6 @@ const PER_MSG: usize = 30;
 static mut SCENE: Scene = Scene::new();
 static mut SCENE_BUF: [u8; crate::SCENE_CAP] = [0; crate::SCENE_CAP];
 static mut IDX: [u8; 64] = [0; 64];
-static mut CHUNK: [u8; FILE_CHUNK] = [0; FILE_CHUNK];
-static mut SAVE: [u8; marks::BYTES] = [0; marks::BYTES];
 static mut MARKS: Marks = Marks::new();
 
 fn scene() -> &'static mut Scene {
@@ -133,6 +132,12 @@ struct Incoming {
 struct Ui {
     api: &'static Api,
     s: &'static Api,
+    /// the map drawn once, its window copied to each frame (atlas canvas.rs); None: drawn every frame as before
+    canvas: Option<Canvas>,
+    /// the loader flips whole frames (the map with a canvas); else they are copied
+    flipping: bool,
+    /// this frame's buffer while flipping (asked again after each show)
+    fb: Option<&'static mut [u16]>,
     motor: Motor,
     screen: Screen,
     pack: Option<Pack>,
@@ -238,7 +243,7 @@ fn fmt_dist(m: i32, buf: &mut [u8; 16]) -> &str {
 
 /// The part of a→b inside the panel (grown by m), as render.rs clips: None if it misses.
 fn clip(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))> {
-    let (lo, hi) = (i64::from(-m), i64::from(466 + m));
+    let (lo, hi) = (i64::from(-m), i64::from(render::area().0 + m));
     let (x0, y0) = (i64::from(a.0), i64::from(a.1));
     let (dx, dy) = (i64::from(b.0) - x0, i64::from(b.1) - y0);
     let (mut t0, mut t1) = (0i64, 65536i64);
@@ -264,13 +269,12 @@ fn clip(a: (i32, i32), b: (i32, i32), m: i32) -> Option<((i32, i32), (i32, i32))
 }
 
 /// The places drawn on the map (each cell's scene goes before the next is drawn): their names and pins, for a tap.
-const SHOWN: usize = 24;
-static mut PLACES: [(find::Hit, (i16, i16)); SHOWN] = [(find::Hit::NONE, (0, 0)); SHOWN];
+pub const SHOWN: usize = 24;
 static mut N_SHOWN: usize = 0;
 
 /// The pins the cell just drawn put up, with their names from its scene.
 fn keep_pins() {
-    let (places, n) = unsafe { (&mut *core::ptr::addr_of_mut!(PLACES), &mut *core::ptr::addr_of_mut!(N_SHOWN)) };
+    let (places, n) = (&mut ram().places, unsafe { &mut *core::ptr::addr_of_mut!(N_SHOWN) });
     for &(px, at) in render::drawn_pins() {
         if *n == SHOWN {
             return;
@@ -289,12 +293,15 @@ fn keep_pins() {
 
 /// The place whose pin or name was drawn at (x, y) (the name beside the pin, as render.rs puts it).
 pub fn place_at(x: i32, y: i32) -> Option<find::Hit> {
-    let (places, n) = unsafe { (&*core::ptr::addr_of!(PLACES), *core::ptr::addr_of!(N_SHOWN)) };
+    let (places, n) = (&ram().places, unsafe { *core::ptr::addr_of!(N_SHOWN) });
+    // drawn into a canvas: the tap where it lies there
+    let (ox, oy) = render::origin();
+    let (x, y) = (x + ox, y + oy);
     let mut best: Option<(i32, find::Hit)> = None;
     for (h, (px, py)) in &places[..n] {
         let (px, py) = (i32::from(*px), i32::from(*py));
         let w = font::width(h.name()).min(150);
-        let (x0, x1) = if px + 12 + w < 440 { (px - 16, px + 16 + w) } else { (px - 16 - w, px + 16) };
+        let (x0, x1) = if px + 12 + w < render::area_drawn() - 26 { (px - 16, px + 16 + w) } else { (px - 16 - w, px + 16) };
         let on_name = (x0..x1).contains(&x) && (py - 34..py + 8).contains(&y);
         let d = (x - px).pow(2) + (y - py + 13).pow(2);
         if (on_name || d < 34 * 34) && best.is_none_or(|(b, _)| d < b) {
@@ -386,7 +393,7 @@ impl Ui {
     }
 
     fn save_marks(&self) {
-        let b = unsafe { &mut *core::ptr::addr_of_mut!(SAVE) };
+        let b = &mut ram().save;
         let n = marks().bytes(b);
         let _ = self.api.save(&b[..n]);
     }
@@ -398,8 +405,26 @@ impl Ui {
 
     // --- drawing
 
+    /// The map with a canvas: flipped frames, the map copied from the canvas into each. Else copied frames, which
+    /// keep what is under a partial redraw.
+    fn frame_mode(&mut self) {
+        let flip = self.screen == Screen::Map && self.loading.is_none() && self.canvas.is_some();
+        self.fb = None;
+        if flip {
+            self.fb = self.api.flip_frame();
+            if self.fb.is_none() {
+                // a loader before flips: drawn every frame, as before
+                self.canvas = None;
+            }
+        } else if self.flipping {
+            let _ = self.api.whole_frames(true);
+        }
+        self.flipping = self.fb.is_some();
+    }
+
     fn draw(&mut self) {
         self.dirty = false;
+        self.frame_mode();
         match (self.screen, self.loading) {
             (_, Some((d, t))) => self.draw_loading(d, t),
             (Screen::Map, _) => self.draw_map(),
@@ -417,16 +442,55 @@ impl Ui {
         self.api.show();
     }
 
+    /// Shows what a partial redraw drew; flipping, the frame behind is two frames old, so all of it is drawn.
+    fn show_part(&mut self) {
+        if self.flipping {
+            self.draw();
+        } else {
+            self.api.show();
+        }
+    }
+
     fn draw_map(&mut self) {
         let mut s = self.s;
         let v = self.view();
-        Surface::rect(&mut s, 0, 0, 466, 466, BG.rgb565());
-        self.missing = false;
-        match self.pack {
-            Some(p) => self.draw_cells(&p, &v),
-            None => self.grid(&v),
+        let mut cv = self.canvas.take();
+        match (cv.as_mut(), self.fb.take()) {
+            (Some(c), Some(fb)) => {
+                let r = ram();
+                let path = matches!(self.guide, Guide::Path { .. });
+                let key = canvas::Key {
+                    k: v.k,
+                    heading: v.heading,
+                    stamp: canvas::stamp(&[
+                        u32::from(self.pack.is_some()),
+                        r.track.n as u32,
+                        if path { r.path_n as u32 + 1 } else { 0 },
+                        r.path.first().map_or(0, |p| (p.0 as u16 as u32) << 16 | p.1 as u16 as u32),
+                    ]),
+                };
+                if self.missing {
+                    // cells on their way (near.rs): this frame only, the canvas once they are here
+                    c.direct(fb, &v, |p, d| self.draw_base(p, d));
+                } else {
+                    c.show(fb, key, &v, |p, d| self.draw_base(p, d));
+                    if self.missing {
+                        // some were missing after all: drawn again with them
+                        c.stale();
+                    }
+                }
+            }
+            _ => {
+                render::set_origin(0, 0);
+                self.draw_base(&mut s, &v);
+            }
         }
-        self.draw_lines(&v);
+        self.canvas = cv;
+        if self.pack.is_none() && self.frame.is_none() {
+            rrect(&mut s, C - 130, 176, 260, 70, 24, CARD, BG);
+            font::centre(&mut s, C, 186, "No map saved", W);
+            font::centre(&mut s, C, 212, "GPS, track and pins work", GREY);
+        }
         // markers
         for i in 0..marks().n {
             if let Some(p) = self.mark_xy(i) {
@@ -452,10 +516,25 @@ impl Ui {
         }
     }
 
+    /// What the canvas holds (or the panel, with no canvas): the ground, the saved map's cells, the track and path.
+    fn draw_base(&mut self, s: &mut dyn Surface, v: &View) {
+        let (aw, ah) = render::area();
+        let mut s = s;
+        Surface::rect(&mut s, 0, 0, aw, ah, BG.rgb565());
+        self.missing = false;
+        match self.pack {
+            Some(p) => self.draw_cells(s, &p, v),
+            None => self.grid(s, v),
+        }
+        self.draw_lines(s, v);
+    }
+
     /// The pack's cells round the view: the level for this zoom, a coarser one under it where it doesn't reach.
-    fn draw_cells(&mut self, p: &Pack, v: &View) {
+    fn draw_cells(&mut self, s: &mut dyn Surface, p: &Pack, v: &View) {
+        let mut s = s;
+        let (aw, ah) = render::area();
         // (navigating: where you are low on the panel and the map turned, so further round it)
-        let reach = if v.heading != 0 || v.screen != (C, C) { 330 } else { 233 };
+        let reach = if v.heading != 0 || v.screen != (aw / 2, ah / 2) { aw * 330 / 466 } else { aw / 2 };
         let half = reach * 256 / v.k.max(1) + 40;
         let l = p.level_for(v.k);
         let covers = |li: usize| {
@@ -502,11 +581,10 @@ impl Ui {
                         // over the coarser level: its own ground first (the cells are squares, north up)
                         let (x0, y0) = v.px(lv.corner(c, r));
                         let (x1, y1) = v.px(lv.corner(c + 1, r + 1));
-                        let mut s = self.s;
-                        Surface::rect(&mut s, x0.max(0), y1.max(0), (x1.min(466) - x0.max(0)).max(0), (y0.min(466) - y1.max(0)).max(0), BG.rgb565());
+                        Surface::rect(&mut s, x0.max(0), y1.max(0), (x1.min(aw) - x0.max(0)).max(0), (y0.min(ah) - y1.max(0)).max(0), BG.rgb565());
                     }
                     render::draw_over(true);
-                    render::draw(self.api, scene(), v, &[], &KEEP);
+                    render::draw(&mut s, scene(), v, &[], &KEEP);
                     render::draw_over(false);
                     keep_pins();
                 }
@@ -515,10 +593,10 @@ impl Ui {
     }
 
     /// No map: a dot every 100 m (so a pan still shows movement).
-    fn grid(&self, v: &View) {
-        let mut s = self.s;
+    fn grid(&self, s: &mut dyn Surface, v: &View) {
+        let mut s = s;
         let step = if v.k >= 68 { 100 } else if v.k >= 16 { 500 } else { 2000 };
-        let half = 233 * 256 / v.k.max(1);
+        let half = render::area().0 / 2 * 256 / v.k.max(1);
         let x0 = (v.at.0 - half).div_euclid(step) * step;
         let y0 = (v.at.1 - half).div_euclid(step) * step;
         let mut y = y0;
@@ -531,16 +609,11 @@ impl Ui {
             }
             y += step;
         }
-        if self.frame.is_none() {
-            rrect(&mut s, C - 130, 176, 260, 70, 24, CARD, BG);
-            font::centre(&mut s, C, 186, "No map saved", W);
-            font::centre(&mut s, C, 212, "GPS, track and pins work", GREY);
-        }
     }
 
     /// The track (amber) and the path guided along (blue).
-    fn draw_lines(&self, v: &View) {
-        let mut s = self.s;
+    fn draw_lines(&self, s: &mut dyn Surface, v: &View) {
+        let mut s = s;
         let r = ram();
         let path: &[(i16, i16)] = if matches!(self.guide, Guide::Path { .. }) { &r.path[..r.path_n] } else { &[] };
         for (pts, c, w) in [(&r.track.pts[..r.track.n], TRACK_C, 5), (path, BLUE, 7)] {
@@ -962,7 +1035,7 @@ impl Ui {
             if map && !self.dirty {
                 // only ◎ blinks
                 self.draw_me_button();
-                self.api.show();
+                self.show_part();
             }
             return;
         }
@@ -1307,6 +1380,11 @@ impl Ui {
                             let (from, k) = (pan.unwrap_or(self.centre), self.k().max(1));
                             self.centre = (from.0 - dx * 256 / k, from.1 + dy * 256 / k);
                         }
+                        // the canvas round the new middle, now the finger is off (the next drag never waits)
+                        if let Some(cv) = self.canvas.as_mut() {
+                            cv.settle();
+                        }
+                        self.dirty = true;
                     }
                     Screen::Map if dx.abs() + dy.abs() > DRAG => {
                         let k = self.k().max(1);
@@ -1455,7 +1533,7 @@ impl Ui {
                     let _ = self.api.file_write(self.name(), &[], false);
                 }
                 Some(b'f') if self.inc.on => {
-                    let chunk = unsafe { &mut *core::ptr::addr_of_mut!(CHUNK) };
+                    let chunk = &mut ram().chunk;
                     for &b in &m[1..] {
                         if self.inc.len == FILE_CHUNK {
                             self.flush();
@@ -1521,7 +1599,7 @@ impl Ui {
 
     fn flush(&mut self) {
         if self.inc.on && self.inc.len > 0 {
-            let chunk = unsafe { &*core::ptr::addr_of!(CHUNK) };
+            let chunk = &ram().chunk;
             let _ = self.api.file_write(self.name(), &chunk[..self.inc.len], true);
         }
         self.inc.len = 0;
@@ -1633,6 +1711,9 @@ fn main(api: &'static Api) -> i32 {
     let mut ui = Ui {
         api,
         s: api,
+        canvas: None,
+        flipping: false,
+        fb: None,
         motor: Motor::new(api),
         screen: Screen::Map,
         pack: None,
@@ -1686,7 +1767,7 @@ fn main(api: &'static Api) -> i32 {
         missing: false,
     };
     {
-        let b = unsafe { &mut *core::ptr::addr_of_mut!(SAVE) };
+        let b = &mut ram().save;
         let n = api.load(b);
         if n > 0 {
             marks().parse(&b[..n as usize]);
@@ -1699,6 +1780,8 @@ fn main(api: &'static Api) -> i32 {
     let _ = api.whole_frames(true);
     // RAM for the map round you: as much of 1 MiB as the watch spares
     ui.near = [1024, 768, 512, 256].iter().find_map(|&kb| api.memory(kb * 1024)).and_then(Near::new);
+    // the map drawn once into a canvas, its window flipped to the panel: a drag copies rows, no drawing
+    ui.canvas = Canvas::new(api);
     ui.load_pack();
     // the watch's own GPS while the app is open (the loader turns it off on every way out)
     ui.gps_on = api.gps(true) >= 0;

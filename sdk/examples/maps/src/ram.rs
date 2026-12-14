@@ -30,6 +30,12 @@ pub struct Ram {
     pub steps: [Step; STEPS],
     /// turn by turn, as Navigation's (all zero is its empty state)
     pub nav: crate::state::Nav,
+    /// the places drawn on the map, for a tap (ui.rs; all zero is no place)
+    pub places: [(crate::ui::find::Hit, (i16, i16)); crate::ui::SHOWN],
+    /// the markers' file, read or written whole (ui.rs)
+    pub save: [u8; crate::marks::BYTES],
+    /// a file chunk on its way from the phone (ui.rs)
+    pub chunk: [u8; cmf_wp2_app::FILE_CHUNK],
 }
 
 const ROOM: usize = 96 * 96 * 3;

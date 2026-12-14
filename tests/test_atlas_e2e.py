@@ -42,6 +42,11 @@ def shot(emu, name):
     save_png(OUT / f"{name}.png", *emu.frame())
 
 
+def asked(log) -> int:
+    """Scenes Maps asked for, less those it fetched ahead round a still map (keep.rs)."""
+    return sum("scene" in l for l in log) - sum("fetch ahead" in l for l in log)
+
+
 def colours(emu, y0, y1) -> int:
     """Distinct colours in rows y0..y1 near the middle: a map has several, a blank band one."""
     w, h, rgb = emu.frame()
@@ -57,6 +62,7 @@ class AtlasTest(unittest.TestCase):
             open_app(emu, 0)
             # whole frames (FRAMES): the loader gave Maps a back buffer
             back_at = harness.u32(emu, firmware.STUB_RAM + harness.LOADER_BLOCK_OFF) + harness.symbol(LOADER_ELF, "ui::BACK")
+            flip_at = harness.u32(emu, firmware.STUB_RAM + harness.LOADER_BLOCK_OFF) + harness.symbol(LOADER_ELF, "ui::FLIP")
 
             def host():
                 async def run():
@@ -82,7 +88,10 @@ class AtlasTest(unittest.TestCase):
             shot(emu, "1b-moved")
             moved = emu.frame()[2]
             self.assertNotEqual(moved, home, "the map moved")
-            self.assertEqual(sum("scene" in l for l in log), 1, log)  # within the scene: nothing asked
+            # within the scene: nothing asked (the scenes Maps fetches ahead round a still map aside, keep.rs)
+            self.assertEqual(asked(log), 1, log)
+            # flipped frames: the map is copied from its canvas, no frame drawn through the loader
+            self.assertEqual(harness.u32(emu, flip_at) & 0xFF, 1, "Maps flips whole frames")
             tap(emu, ME, pause=2)
             self.assertNotEqual(emu.frame()[2], moved, "back to us")
 
@@ -146,7 +155,7 @@ class AtlasTest(unittest.TestCase):
             emu.send("r -80", pause=2)  # one detent, delta +1: the first turn on the map, drawn at once
             shot(emu, "6-step")
             self.assertGreater(colours(emu, 150, 350), 3, log)
-            self.assertEqual(sum("scene" in l for l in log), 3, log)  # home's, the search's and the route's
+            self.assertEqual(asked(log), 3, log)  # home's, the search's and the route's
 
             tap(emu, START, pause=3)
             shot(emu, "7-nav")

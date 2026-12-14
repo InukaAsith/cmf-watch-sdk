@@ -22,6 +22,7 @@
 
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
 use crate::proto::{CATEGORIES, Got, MODES, Model, PICKED, Place, Way};
+use crate::canvas::{self, Canvas};
 use crate::render::{self, View};
 use crate::keep::Keep;
 use crate::scene::{Ev, Scene};
@@ -365,6 +366,12 @@ fn way_icon(s: &mut &'static Api, mode: usize, cx: i32, cy: i32, c: Rgb, bg: Rgb
 struct Ui {
     api: &'static Api,
     s: &'static Api,
+    /// the map drawn once, its window copied to each frame (canvas.rs); None: drawn every frame as before
+    canvas: Option<Canvas>,
+    /// the loader flips whole frames (a map screen with a canvas); else they are copied
+    flipping: bool,
+    /// this frame's buffer while flipping (asked again after each show)
+    frame: Option<&'static mut [u16]>,
     screen: Screen,
     motor: Motor,
     query: [u8; QUERY],
@@ -627,10 +634,37 @@ impl Ui {
         self.draw();
     }
 
+    /// A map screen with a canvas: flipped frames, the map copied from the canvas into each. Else copied frames,
+    /// which keep what is under a partial redraw.
+    fn frame_mode(&mut self) {
+        let flip = has_map(self.screen) && self.canvas.is_some();
+        self.frame = None;
+        if flip {
+            self.frame = self.api.flip_frame();
+            if self.frame.is_none() {
+                // a loader before flips: drawn every frame, as before
+                self.canvas = None;
+            }
+        } else if self.flipping {
+            let _ = self.api.whole_frames(true);
+        }
+        self.flipping = self.frame.is_some();
+    }
+
+    /// Shows what a partial redraw drew; flipping, the frame behind is two frames old, so all of it is drawn.
+    fn show_part(&mut self) {
+        if self.flipping {
+            self.draw();
+        } else {
+            self.api.show();
+        }
+    }
+
     fn draw(&mut self) {
         let mut s = self.s;
         self.drawn_at = self.api.now();
         self.nav_due = false;
+        self.frame_mode();
         if !has_map(self.screen) {
             Surface::rect(&mut s, 0, 0, 466, 466, 0);
         }
@@ -680,7 +714,44 @@ impl Ui {
                     (C - 30, view::ME_Y - 30, C + 30, view::ME_Y + 30),
                 ],
             };
-            render::draw(self.api, sc, v, route, keep);
+            let frame = self.frame.take();
+            match (self.canvas.as_mut(), frame) {
+                (Some(cv), Some(frame)) => {
+                    let ends = |i: usize| route.get(i).map_or(0, |p| (p.0 as u16 as u32) << 16 | p.1 as u16 as u32);
+                    let key = canvas::Key {
+                        k: v.k,
+                        heading: v.heading,
+                        stamp: canvas::stamp(&[
+                            u32::from(sc.id),
+                            route.len() as u32,
+                            ends(0),
+                            ends(route.len().wrapping_sub(1)),
+                            u32::from(render::places_shown()),
+                            self.screen as u32,
+                        ]),
+                    };
+                    let v0 = *v;
+                    if !sc.done {
+                        // the scene still coming in: this frame only, the canvas once all of it is here
+                        cv.direct(frame, v, |p, d| render::draw(p, sc, d, route, keep));
+                    } else {
+                        cv.show(frame, key, v, |p, d| {
+                            // the buttons' boxes where the panel lies in the canvas
+                            let (mx, my) = (d.screen.0 - v0.screen.0, d.screen.1 - v0.screen.1);
+                            let mut kept = [(0, 0, 0, 0); 8];
+                            let n = keep.len().min(kept.len());
+                            for (o, &(x0, y0, x1, y1)) in kept.iter_mut().zip(keep) {
+                                *o = (x0 + mx, y0 + my, x1 + mx, y1 + my);
+                            }
+                            render::draw(p, sc, d, route, &kept[..n]);
+                        });
+                    }
+                }
+                _ => {
+                    render::set_origin(0, 0);
+                    render::draw(&mut self.s, sc, v, route, keep);
+                }
+            }
         } else {
             let mut s = self.s;
             Surface::rect(&mut s, 0, 0, 466, 466, render::BG.rgb565());
@@ -1980,10 +2051,19 @@ impl Ui {
         };
         if self.screen == Screen::Nav {
             // the drag ends where the last move left it; the streets round there asked for
+            if self.pan.is_some() {
+                if let Some(cv) = self.canvas.as_mut() {
+                    cv.settle();
+                }
+            }
             self.pan = None;
             return self.nav_more();
         }
         if let Some(from) = self.pan.take() {
+            // the canvas round the map's new middle, now the finger is off
+            if let Some(cv) = self.canvas.as_mut() {
+                cv.settle();
+            }
             // the drag ends where the finger lifts (a lift the panel misplaced: where the last move left it)
             let v = self.home_view();
             let k = v.k.max(1);
@@ -2164,7 +2244,7 @@ impl Ui {
                 return;
             }
         }
-        self.api.show();
+        self.show_part();
     }
 
     /// The watch's own GPS on or off (◎ held).
@@ -2204,7 +2284,7 @@ impl Ui {
     fn me_changed(&mut self, was: Option<Rgb>) {
         if self.gps_colour() != was && self.screen == Screen::Home {
             self.draw_me();
-            self.api.show();
+            self.show_part();
         }
     }
 
@@ -2610,7 +2690,7 @@ impl Ui {
         } else if redraw {
             self.draw();
         } else if show {
-            self.api.show();
+            self.show_part();
         }
     }
 }
@@ -2620,6 +2700,9 @@ fn main(api: &'static Api) -> i32 {
     let mut ui = Ui {
         api,
         s: api,
+        canvas: None,
+        flipping: false,
+        frame: None,
         screen: Screen::Home,
         motor: Motor::new(api),
         query: [0; QUERY],
@@ -2680,6 +2763,8 @@ fn main(api: &'static Api) -> i32 {
         scene().set_buf(buf);
         unsafe { *core::ptr::addr_of_mut!(KEEP) = Keep::new(rest) };
     }
+    // the map drawn once into a canvas, its window flipped to the panel: a drag copies rows, no drawing
+    ui.canvas = Canvas::new(api);
     ui.draw();
     ui.send(b"R");
     // the map is asked for with the hello too: a phone that is awake answers both

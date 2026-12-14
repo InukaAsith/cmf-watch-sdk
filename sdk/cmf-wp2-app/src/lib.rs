@@ -79,6 +79,21 @@ pub static MOVES_OFF: &[u8] = &[0x1D, 1, 0, 0, 0];
 pub static FRAMES_ON: &[u8] = &[0x1E, 1, 0, 0, 1];
 #[doc(hidden)]
 pub static FRAMES_OFF: &[u8] = &[0x1E, 1, 0, 0, 0];
+#[doc(hidden)]
+pub static FRAMES_FLIP: &[u8] = &[0x1E, 1, 0, 0, 2];
+
+/// Pixels in a whole frame ([`Api::flip_frame`]): 466 × 466 RGB565, row after row.
+pub const FRAME_PX: usize = 466 * 466;
+
+// The simulator's flip: the app's frame in a host buffer, given to the sim's panel at each show (sim_flip_show).
+#[cfg(wp2_sim)]
+static SIM_FLIP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(wp2_sim)]
+static mut SIM_FRAME: [u16; FRAME_PX] = [0; FRAME_PX];
+#[cfg(wp2_sim)]
+fn sim_frame() -> &'static mut [u16; FRAME_PX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(SIM_FRAME) }
+}
 
 /// The latest GPS fix as the watch parsed it (docs/abi-1.4.md, "GPS"). Personal data: show it, record it on the
 /// watch if the user asked for that, but never log it or send it unasked.
@@ -203,6 +218,18 @@ impl Bitmap {
 
 impl Api {
     pub fn rect(&self, x: i16, y: i16, w: u16, h: u16, rgb565: u16) {
+        #[cfg(wp2_sim)]
+        if SIM_FLIP.load(core::sync::atomic::Ordering::Relaxed) {
+            let (x0, y0) = (i32::from(x).max(0), i32::from(y).max(0));
+            let (x1, y1) = ((i32::from(x) + i32::from(w)).min(466), (i32::from(y) + i32::from(h)).min(466));
+            let f = sim_frame();
+            for row in y0..y1 {
+                if x0 < x1 {
+                    f[(row * 466 + x0) as usize..(row * 466 + x1) as usize].fill(rgb565);
+                }
+            }
+            return;
+        }
         (self.fill_rect)(x, y, w, h, rgb565)
     }
 
@@ -251,7 +278,50 @@ impl Api {
     }
 
     pub fn show(&self) {
+        #[cfg(wp2_sim)]
+        if SIM_FLIP.load(core::sync::atomic::Ordering::Relaxed) {
+            // the frame to the sim's panel, a span of equal pixels a rect
+            let f = sim_frame();
+            for y in 0..466 {
+                let r = &f[y * 466..(y + 1) * 466];
+                let mut a = 0;
+                while a < r.len() {
+                    let mut b = a + 1;
+                    while b < r.len() && r[b] == r[a] {
+                        b += 1;
+                    }
+                    (self.fill_rect)(a as i16, y as i16, (b - a) as u16, 1, r[a]);
+                    a = b;
+                }
+            }
+        }
         (self.present)()
+    }
+
+    /// Flipped whole frames: the buffer to draw the next frame into, every pixel of it ([`FRAME_PX`]), the
+    /// app's own writes and [`rect`](Api::rect) / [`text`](Api::text) / [`pixels`](Api::pixels) alike. At each
+    /// [`show`](Api::show) the loader shows this buffer in place of the panel's, no copy, and the panel's old one
+    /// (a frame behind, not this one) becomes the next back buffer: ask for it again after each `show`. For screens
+    /// that redraw all of the panel every frame (a map); [`whole_frames`](Api::whole_frames)`(true)` goes back to
+    /// copied frames (the latest frame under the next draws), `false` to none. None on a loader before flips (keep
+    /// drawing as before) or when the 434 KB for the second buffer aren't free.
+    pub fn flip_frame(&self) -> Option<&'static mut [u16]> {
+        if self.abi_minor < 2 {
+            return None;
+        }
+        #[cfg(not(wp2_sim))]
+        {
+            let at = (self.lv_submit)(FRAMES_FLIP.as_ptr(), FRAMES_FLIP.len());
+            if at <= 0 {
+                return None;
+            }
+            Some(unsafe { core::slice::from_raw_parts_mut(at as usize as *mut u16, FRAME_PX) })
+        }
+        #[cfg(wp2_sim)]
+        {
+            SIM_FLIP.store(true, core::sync::atomic::Ordering::Relaxed);
+            Some(sim_frame())
+        }
     }
 
     pub fn event(&self, timeout_ms: u32) -> Option<Event> {
@@ -351,6 +421,11 @@ impl Api {
         if self.abi_minor < 2 {
             return -22;
         }
+        #[cfg(wp2_sim)]
+        if SIM_FLIP.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            // the frame shown is the panel's: the copies draw on it
+            self.show();
+        }
         let r = if on { FRAMES_ON } else { FRAMES_OFF };
         (self.lv_submit)(r.as_ptr(), r.len())
     }
@@ -381,6 +456,34 @@ impl Api {
         {
             static mut SIM_MEM: [u8; 1024 * 1024] = [0; 1024 * 1024];
             (size > 0).then(|| unsafe { &mut (&mut *core::ptr::addr_of_mut!(SIM_MEM))[..size] })
+        }
+    }
+
+    /// A second block as [`memory`](Api::memory) gives, held alongside it: `slot` 1 (0 is `memory`'s). The map apps
+    /// draw their canvas into it. None as `memory`, and on a loader before 2026-12-14 (one block only).
+    pub fn memory_in(&self, slot: u8, size: usize) -> Option<&'static mut [u8]> {
+        if slot == 0 {
+            return self.memory(size);
+        }
+        if self.abi_minor < 2 || slot != 1 || size > 1024 * 1024 {
+            return None;
+        }
+        #[cfg(not(wp2_sim))]
+        {
+            static mut REC: [u8; 9] = [0x1F, 5, 0, 0, 0, 0, 0, 0, 0];
+            let rec = unsafe { &mut *core::ptr::addr_of_mut!(REC) };
+            rec[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            rec[8] = slot;
+            let at = (self.lv_submit)(rec.as_ptr(), rec.len());
+            if at <= 0 || size == 0 {
+                return None;
+            }
+            Some(unsafe { core::slice::from_raw_parts_mut(at as usize as *mut u8, size) })
+        }
+        #[cfg(wp2_sim)]
+        {
+            static mut SIM_MEM1: [u8; 1024 * 1024] = [0; 1024 * 1024];
+            (size > 0).then(|| unsafe { &mut (&mut *core::ptr::addr_of_mut!(SIM_MEM1))[..size] })
         }
     }
 

@@ -21,6 +21,8 @@ fn main() {}
 
 #[cfg(any(target_os = "none", wp2_sim))]
 mod render;
+#[cfg(any(target_os = "none", wp2_sim))]
+mod canvas;
 /// The turn views' accent (view.rs): a map app's blue.
 #[cfg(any(target_os = "none", wp2_sim))]
 const ACCENT: cmf_wp2_ui::color::Rgb = cmf_wp2_ui::color::Rgb(0x42, 0x85, 0xF4);

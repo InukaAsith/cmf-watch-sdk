@@ -34,6 +34,13 @@ pub const VIEW_OPEN: u32 = 0x101898BD;
 pub const VIEW_LAYOUT: u32 = 0x101D72FF;
 pub const VIEW_TABLE: u32 = 0x100004B8;
 pub const VIEW_TABLE_END: u32 = 0x100013E8;
+// (view_id, message, value, flags): queues a view message on ui_service, 0 when queued; messages with bit 7 set reach
+// the view's own callback (a flipped frame wakes the UI thread without waiting for its timer)
+pub const VIEW_POST_MESSAGE: u32 = 0x10182061;
+// (disp): a synchronous refresh of the display, now instead of at LVGL's next refresh period
+pub const LV_REFR_NOW: u32 = 0x101C76A7;
+// drains the VG-Lite GPU's pending work (it may still read the image being replaced); 0 on success
+pub const VG_LITE_FINISH: u32 = 0x101915AD;
 
 pub const LV_DISP_GET_SCR_ACT: u32 = 0x101255E1;
 pub const LV_IMG_CREATE: u32 = 0x1013ED39;

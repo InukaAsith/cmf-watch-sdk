@@ -504,6 +504,25 @@ the UI thread (`ui::COPY`) and waits, 60 ms at most, until the tick has copied t
 invalidated them: LVGL only ever reads whole frames. A resume copies the whole back buffer. Off copies the last frame
 across and frees it; stopping the app frees it.
 
+### Flipped frames (loader 15, 2026-12-14)
+
+Mode 2 of the same record shows the back buffer in place of the panel's at each `present()`, no copy:
+
+```text
+[0x1E, 1, 0, 0, 2]   reply: the back buffer's address (a positive i32), -12 without memory, -22 before loader 15
+```
+
+`Api::flip_frame() -> Option<&'static mut [u16]>` (466 × 466 RGB565). The app writes the buffer itself and/or with
+`rect`/`text`/`pixels` (they draw into it too), then `present()`: it sets `ui::SWAP`, posts view message `0xFA` so the
+UI thread swaps at once (else its next 10 ms tick does), and waits for it (60 ms at most). The UI thread syncs the
+back buffer to PSRAM, waits for the GPU (`VG_LITE_FINISH`), installs it as the image's source (the other of two
+descriptors), invalidates the image and refreshes the display at once (`LV_REFR_NOW`); the old buffer becomes the back
+buffer. So the next back buffer holds the frame before last: the app asks for it again after each `present()` and
+draws every pixel. Mode 1 while flipping copies the shown frame into the back buffer first (partial redraws work
+again), mode 0 frees it. Maps, Offline Maps and Navigation flip on their map screens and copy elsewhere
+(`sdk/examples/atlas/src/canvas.rs`: the map drawn once into a canvas in MEM slot 1, a drag copies the panel's window
+out of it). Stock addresses from the upstream direct display (fmctools #41), JX402 1.0.0.73.
+
 ## App memory (loader of 2026-12-07, no ABI bump)
 
 An app's block is 128 KiB, code and data together; some apps need more RAM than that for data they read from NAND
@@ -526,3 +545,6 @@ batch:
 - The block is not in the app block: records that name pixels (`BLIT`, `IMAGE_SRC`) still take only the app
   block's. FILE reads land in the record as before; the app copies them on.
 - Simulator: a host buffer of the size asked (its addresses do not fit the `i32` reply).
+- Loader 15: two blocks, one a slot. `[0x1F, 5, 0, 0, size u32 LE, slot u8]` (slot 0 or 1; the four-byte record is
+  slot 0), `Api::memory_in(slot, size)`; each block alone follows the rules above, and the app's end frees both. The
+  map apps keep their canvas in slot 1. `-22` on an older loader.
