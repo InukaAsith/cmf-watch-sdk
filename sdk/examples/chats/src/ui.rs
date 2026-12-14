@@ -406,6 +406,8 @@ struct Ui {
     tab: u8,
     /// Notes: the watch's own note open (its uid); the phone got what the watch kept this run
     own_open: Option<u16>,
+    /// Notes: what the keyboard asks for: 0 more of the note, 1 a new note's title, 2 its text, 3 a new title
+    ask: u8,
     own_synced: bool,
     /// WhatsApp's voice notes: the one playing; the recording under way is one (not voice typing)
     voice: voice::Voice,
@@ -479,6 +481,7 @@ fn main(api: &'static Api) -> i32 {
         syncing: false,
         tab: 0,
         own_open: None,
+        ask: 0,
         own_synced: false,
         voice: voice::Voice::new(),
         note: false,
@@ -659,6 +662,11 @@ fn main(api: &'static Api) -> i32 {
                         ui.draw()
                     }
                     Screen::Chat => ui.go(Screen::List),
+                    // Notes: a new note given up before its title goes; after it, its page
+                    Screen::Quick | Screen::Qwerty | Screen::Dial if crate::PLAIN && core::mem::take(&mut ui.ask) == 1 => {
+                        ui.n_typed = 0;
+                        ui.go(Screen::List)
+                    }
                     Screen::Quick | Screen::Qwerty | Screen::Dial => ui.go(Screen::Chat),
                     Screen::Emoji => ui.go(Screen::Qwerty),
                     Screen::Voice => {
@@ -803,6 +811,15 @@ fn main(api: &'static Api) -> i32 {
                     if matches!(m.first(), Some(b'P' | b'W' | b'G' | b'H')) {
                         // the online dot and the title (Notes: a new note's, once named) are in the header
                         head = true;
+                    }
+                    if m.first() == Some(&b'K') && m.len() > 1 {
+                        // a picker answers a row tapped or a search typed (WhatsApp's contacts, Gemini's models):
+                        // its list, from the top, whatever screen that left
+                        if ui.screen != Screen::List {
+                            ui.screen = Screen::List;
+                            ui.go(Screen::List);
+                        }
+                        ui.list_scroll = 0;
                     }
                     let typing = model().typing;
                     let e = model().apply(m);
@@ -949,6 +966,23 @@ impl Ui {
         }
         self.head_at = self.api.now();
         self.own_open = Some(uid);
+    }
+
+    /// The open note of the watch's renamed: kept, sent to the phone again (its title is its item 0), shown.
+    fn rename_own(&mut self, title: &[u8]) {
+        let Some(uid) = self.own_open else { return };
+        let api = self.api;
+        if own().set_title(uid, title) {
+            own().ask(uid, 0, |m| {
+                let _ = api.send(m);
+            });
+            self.own_changed();
+            self.show_own(uid);
+            self.motor.play(haptic::DONE);
+        } else {
+            self.motor.play(haptic::DOUBLE);
+        }
+        self.go(Screen::Chat);
     }
 
     /// Typed into a note of the watch's: a new one's title, a line, or "• Delete note".
@@ -1301,9 +1335,10 @@ impl Ui {
             m.open.and_then(|id| m.chat(id)).map(|c| c.name.as_str()).unwrap_or(m.title.as_str())
         };
         if crate::PLAIN {
-            // a note's title, as written
+            // a note's title, apart from its text (a tap renames it)
             let (t, _) = clip(name, 240);
-            centre(&mut s, C, 36, t, W);
+            centre(&mut s, C, 34, t, ACCENT.rgb565());
+            rule(&mut s, FEED_TOP - 12);
             Surface::rect(&mut s, 0, FEED_END, 466, 466 - FEED_END, 0);
             return self.chat_buttons(&mut s);
         }
@@ -1505,8 +1540,14 @@ impl Ui {
         let mut s = Dot(self.api);
         let typed = fit(&self.typed[..self.n_typed], TYPED_MAX);
         if typed.is_empty() {
-            centre(&mut s, C, y0, "Message", DIM);
-            Surface::rect(&mut s, C - 44, y0 - 2, 3, 20, ACCENT.rgb565());
+            let hint = match self.ask {
+                _ if !crate::PLAIN => "Message",
+                1 | 3 => "Title",
+                2 => "Write the note",
+                _ => "More of the note",
+            };
+            centre(&mut s, C, y0, hint, DIM);
+            Surface::rect(&mut s, C - font::width(hint) / 2 - 8, y0 - 2, 3, 20, ACCENT.rgb565());
             return;
         }
         let mut lines = [""; 8];
@@ -1555,6 +1596,11 @@ impl Ui {
         // a reply: what it answers
         let (lead, to) = match self.reply.and_then(|i| m.msgs.get(usize::from(i))) {
             Some(r) if crate::VOICE => ("Reply ", if r.text.as_str().is_empty() { "Photo" } else { r.text.as_str() }),
+            // Notes: what is asked for
+            _ if crate::PLAIN && self.ask == 1 => ("New note: ", "title"),
+            _ if crate::PLAIN && self.ask == 2 => ("New note: ", "text"),
+            _ if crate::PLAIN && self.ask == 3 => ("Rename ", "note"),
+            _ if crate::PLAIN => ("Add to ", to),
             _ => ("To ", to),
         };
         let (to, _) = clip(to, 200);
@@ -1891,21 +1937,38 @@ impl Ui {
         if n == 0 {
             return;
         }
+        let ask = if crate::PLAIN { core::mem::take(&mut self.ask) } else { 0 };
         if crate::PLAIN && self.tab == 0 && (id == NEW_NOTE || self.own_open.is_some()) {
-            return self.write_own(id, &text[..n]);
+            if ask == 3 {
+                return self.rename_own(&text[..n]);
+            }
+            self.write_own(id, &text[..n]);
+            if ask == 1 && self.own_open.is_some() {
+                // the title is in: now the note itself
+                self.ask = 2;
+                self.go(Screen::Qwerty);
+            }
+            return;
         }
         let mut out = [0u8; MSG_MAX];
         out[0] = b's';
         out[1] = id;
-        out[2..2 + n].copy_from_slice(&text[..n]);
+        // Notes: a phone's note renamed (its action, as "• Delete note")
+        let lead: &[u8] = if ask == 3 { "\u{2022} Title: ".as_bytes() } else { b"" };
+        let n = n.min(MSG_MAX - 2 - lead.len());
+        out[2..2 + lead.len()].copy_from_slice(lead);
+        out[2 + lead.len()..2 + lead.len() + n].copy_from_slice(&text[..n]);
+        let n = lead.len() + n;
         let _ = self.api.send(&out[..2 + n]);
         self.reply = None;
-        if crate::ASSISTANT {
+        // Gemini's "• Model …" and "• Thinking …" (its … menu): the phone answers with a picker, not an answer
+        let action = crate::ASSISTANT && text.starts_with("\u{2022} ".as_bytes());
+        if crate::ASSISTANT && !action {
             self.asked = out;
             self.asked_n = 2 + n;
             self.pending = Some((self.api.now(), 0));
         }
-        if !crate::PLAIN {
+        if !crate::PLAIN && !action {
             model().append_local(&text[..n]);
         }
         self.motor.play(haptic::DONE);
@@ -2183,11 +2246,13 @@ impl Ui {
                         self.own_open = None;
                     }
                     if crate::PLAIN && self.tab == 0 && id == NEW_NOTE {
-                        // a note of the watch's: no phone needed (what is typed first is its title)
+                        // a note of the watch's, no phone needed: the keyboard asks its title, then its text
                         self.motor.play(haptic::TICK);
                         model().apply(b"H\x01New note");
                         self.head_at = self.api.now();
-                        return self.go(Screen::Chat);
+                        self.ask = 1;
+                        self.n_typed = 0;
+                        return self.go(Screen::Qwerty);
                     }
                     // + : a new chat (Gemini, Notes), whom to write to (WhatsApp, Mail: the phone's picker)
                     let _ = self.api.send(&[b'o', id]);
@@ -2239,6 +2304,18 @@ impl Ui {
             Screen::Chat if crate::VOICE && self.menu.is_some() => self.menu_tap(x, y),
             Screen::Chat => {
                 if y < FEED_TOP {
+                    if crate::PLAIN && self.tab == 0 && model().open.is_some_and(|id| id != NEW_NOTE) {
+                        // a note's title: a new one, typed over the old
+                        self.motor.play(haptic::TICK);
+                        let m = model();
+                        let t = m.open.and_then(|id| m.chat(id)).map(|c| c.name).unwrap_or(m.title);
+                        let t = t.as_str().as_bytes();
+                        let n = t.len().min(TYPED_MAX);
+                        self.typed[..n].copy_from_slice(&t[..n]);
+                        self.n_typed = n;
+                        self.ask = 3;
+                        return self.go(Screen::Qwerty);
+                    }
                     self.go(Screen::List);
                     return;
                 }

@@ -145,6 +145,28 @@ impl Own {
         Some(uid)
     }
 
+    /// Note `uid`'s title replaced (false: no note, no room). The phone gets all its items again: it takes item 0 as
+    /// the new title and keeps the lines it has once.
+    pub fn set_title(&mut self, uid: u16, title: &[u8]) -> bool {
+        let t = cut(title);
+        let Some(mut a) = self.find(uid) else { return false };
+        let at = a.o + HEAD;
+        let old = usize::from(self.b[at]);
+        if self.n - old + t.len() > CAP {
+            return false;
+        }
+        let (end, new_end) = (at + 1 + old, at + 1 + t.len());
+        self.b.copy_within(end..self.n, new_end);
+        self.b[at] = t.len() as u8;
+        self.b[at + 1..new_end].copy_from_slice(t);
+        self.n = self.n - old + t.len();
+        a.size = a.size - old + t.len();
+        a.sent = 0;
+        self.put(a);
+        self.dirty = true;
+        true
+    }
+
     /// One more line: its item number, or None (no note, no room).
     pub fn append(&mut self, uid: u16, line: &[u8]) -> Option<usize> {
         let t = cut(line);
@@ -363,6 +385,24 @@ mod tests {
         let mut v = Vec::new();
         o.sync(|m| v.push(m.to_vec()));
         v
+    }
+
+    #[test]
+    fn renames_and_sends_again() {
+        let mut o = Box::new(Own::new());
+        let a = o.create(b"Shop").unwrap();
+        o.append(a, b"milk").unwrap();
+        let b = o.create(b"Later").unwrap();
+        o.message(&[b'a', a as u8, (a >> 8) as u8, 1]);
+        assert!(o.set_title(a, b"Groceries for the week"));
+        assert_eq!(o.item(a, 0).unwrap(), b"Groceries for the week");
+        assert_eq!(o.item(a, 1).unwrap(), b"milk");
+        assert_eq!(o.item(b, 0).unwrap(), b"Later");
+        assert!(!o.synced(a));
+        assert!(o.set_title(a, b"Go"));
+        assert_eq!(o.item(a, 0).unwrap(), b"Go");
+        assert_eq!(o.item(b, 0).unwrap(), b"Later");
+        assert!(!o.set_title(999, b"x"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ mod model;
 pub const ASSISTANT: bool = false;
 pub const TITLE: &str = "NOTES";
 /// An open conversation with nothing in it yet.
-pub const EMPTY: &str = "Type to write";
+pub const EMPTY: &str = "Aa below adds to the note";
 /// Notes: a page (title, plain text, checklists), not chat bubbles; the phone echoes what is typed.
 pub const PLAIN: bool = true;
 /// WhatsApp's voice notes: recorded and sent, played on the speaker (voice.rs).

@@ -1,13 +1,13 @@
 # The watch apps CMFX ships in its IPA (scripts/release-apps): crate, version, name on the watch.
 # Bump a version when its app changes: CMFX offers an update when the bundled one is newer than the watch's.
-assistant	28	Gemini
+assistant	29	Gemini
 atlas	27	Maps
 browser	27	Browser
-chats	34	WhatsApp
+chats	35	WhatsApp
 mail	20	Mail
 maps	18	Offline Maps
 nav	21	Navigation
-notepad	21	Notes
+notepad	22	Notes
 photos	17	Photos
 spotify	19	Spotify Control
 spplayer	9	Spotify
