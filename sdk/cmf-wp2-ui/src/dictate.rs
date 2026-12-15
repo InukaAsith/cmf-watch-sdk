@@ -21,10 +21,13 @@ use cmf_wp2_app::mic::Voice;
 use cmf_wp2_app::Api;
 
 const BLOCK: usize = 240;
-const MSG: usize = 4 + adpcm::BLOCK_HEADER + BLOCK / 2;
-/// blocks waiting for the outbox: ~0.9 s (the phone collects them about every 40 ms; a Bluetooth stall that long
-/// drops nothing, where a full queue would cut 30 ms out of a recording)
-const QUEUE: usize = 30;
+/// One block's message (`~a seq block`), the unit of a queue given with [`Dictate::give_queue`].
+pub const MSG: usize = 4 + adpcm::BLOCK_HEADER + BLOCK / 2;
+/// blocks waiting for the outbox: 0.36 s (the phone collects them about every 40 ms)
+const QUEUE: usize = 12;
+/// A recording's queue an app gives from memory of its own (not the stack): ~1 s, so a Bluetooth stall that long
+/// drops nothing (a full queue cuts 30 ms out of the recording).
+pub const RECORD_QUEUE: usize = 32;
 const LISTEN_MAX_MS: u32 = 30_000;
 /// A recording: 30 minutes at most.
 const RECORD_MAX_MS: u32 = 30 * 60_000;
@@ -118,8 +121,17 @@ impl Dictate {
     }
 
     /// Starts listening (`record`: a recording the phone keeps, else dictation). Draw the screen after it.
+    /// A bigger queue for the sound on its way, in memory the app has spare (RECORD_QUEUE blocks: ~1 s): kept for
+    /// every start after.
+    pub fn give_queue(&mut self, q: &'static mut [[u8; MSG]]) {
+        let n = q.len().min(RECORD_QUEUE);
+        self.enc.ext = Some(&mut q[..n]);
+    }
+
     pub fn start(&mut self, api: &Api, record: bool) {
+        let ext = self.enc.ext.take();
         *self = Self::new();
+        self.enc.ext = ext;
         self.record = record;
         self.since = api.now();
         if api.send(if record { b"~3" } else { b"~1" }) == -107 {
@@ -347,11 +359,13 @@ struct Enc {
     n: usize,
     seq: u16,
     queue: [[u8; MSG]; QUEUE],
-    q_len: [u8; QUEUE],
+    q_len: [u8; RECORD_QUEUE],
     q_head: usize,
     q_n: usize,
     /// `~0` still to send, after every block
     ending: bool,
+    /// the app's bigger queue, used in place of `queue` (give_queue)
+    ext: Option<&'static mut [[u8; MSG]]>,
 }
 
 impl Enc {
@@ -362,10 +376,19 @@ impl Enc {
             n: 0,
             seq: 0,
             queue: [[0; MSG]; QUEUE],
-            q_len: [0; QUEUE],
+            q_len: [0; RECORD_QUEUE],
             q_head: 0,
             q_n: 0,
             ending: false,
+            ext: None,
+        }
+    }
+
+    /// The queue in use: the app's, else the small one.
+    fn q(&mut self) -> &mut [[u8; MSG]] {
+        match self.ext.as_deref_mut() {
+            Some(q) => q,
+            None => &mut self.queue,
         }
     }
 
@@ -378,11 +401,12 @@ impl Enc {
     }
 
     fn push(&mut self, m: &[u8]) -> bool {
-        if self.q_n == QUEUE {
+        let cap = self.q().len();
+        if self.q_n == cap {
             return false;
         }
-        let i = (self.q_head + self.q_n) % QUEUE;
-        self.queue[i][..m.len()].copy_from_slice(m);
+        let i = (self.q_head + self.q_n) % cap;
+        self.q()[i][..m.len()].copy_from_slice(m);
         self.q_len[i] = m.len() as u8;
         self.q_n += 1;
         true
@@ -391,10 +415,11 @@ impl Enc {
     fn flush(&mut self, api: &Api) {
         while self.q_n > 0 {
             let i = self.q_head;
-            if api.send(&self.queue[i][..usize::from(self.q_len[i])]) == -11 {
+            let n = usize::from(self.q_len[i]);
+            if api.send(&self.q()[i][..n]) == -11 {
                 return; // the outbox is full: the phone takes it soon
             }
-            self.q_head = (i + 1) % QUEUE;
+            self.q_head = (i + 1) % self.q().len();
             self.q_n -= 1;
         }
         if self.ending && api.send(b"~0") != -11 {

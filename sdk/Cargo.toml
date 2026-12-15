@@ -16,9 +16,3 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 
-# Offline Maps and Spotify fill their 128 KiB image: their code as small as it goes
-[profile.release.package.maps]
-opt-level = "z"
-
-[profile.release.package.spplayer]
-opt-level = "z"

@@ -8,6 +8,7 @@
 //! and waits for it to fill again if the link runs dry.
 
 use cmf_wp2_app::{adpcm, Api};
+use cmf_wp2_ui::dictate;
 
 const BLOCK: usize = 125;
 const BLOCK_PCM: usize = 488;
@@ -33,6 +34,14 @@ fn mem() -> &'static mut Mem {
 fn mem() -> &'static mut Mem {
     static mut SIM: Mem = Mem { store: [[0; BLOCK]; STORE], pcm: [0; BLOCK_PCM] };
     unsafe { &mut *core::ptr::addr_of_mut!(SIM) }
+}
+
+/// A recording's queue for the sound on its way to the phone (cmf_wp2_ui::dictate, ~1 s) in the notes' store: the
+/// mic and the speaker never run at once (a note stops when the mic starts).
+pub fn rec_queue() -> &'static mut [[u8; dictate::MSG]] {
+    const N: usize = dictate::RECORD_QUEUE;
+    const _: () = assert!(N * dictate::MSG <= STORE * BLOCK);
+    unsafe { core::slice::from_raw_parts_mut(mem().store.as_mut_ptr() as *mut [u8; dictate::MSG], N) }
 }
 
 pub struct Voice {

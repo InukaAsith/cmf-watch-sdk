@@ -36,6 +36,8 @@ pub struct Ram {
     pub save: [u8; crate::marks::BYTES],
     /// a file chunk on its way from the phone (ui.rs)
     pub chunk: [u8; cmf_wp2_app::FILE_CHUNK],
+    /// the markers (marks.rs): here, not in the app's image
+    pub marks: crate::marks::Marks,
 }
 
 const ROOM: usize = 96 * 96 * 3;
@@ -59,6 +61,7 @@ fn ptr() -> *mut Ram {
 
 pub fn init() {
     unsafe { core::ptr::write_bytes(ptr() as *mut u8, 0, core::mem::size_of::<Ram>()) };
+    unsafe { core::ptr::addr_of_mut!((*ptr()).marks).write(crate::marks::Marks::new()) };
     ram().track.clear();
 }
 

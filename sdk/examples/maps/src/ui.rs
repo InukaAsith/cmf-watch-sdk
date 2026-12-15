@@ -84,13 +84,12 @@ const PER_MSG: usize = 30;
 static mut SCENE: Scene = Scene::new();
 static mut SCENE_BUF: [u8; crate::SCENE_CAP] = [0; crate::SCENE_CAP];
 static mut IDX: [u8; 64] = [0; 64];
-static mut MARKS: Marks = Marks::new();
 
 fn scene() -> &'static mut Scene {
     unsafe { &mut *core::ptr::addr_of_mut!(SCENE) }
 }
 fn marks() -> &'static mut Marks {
-    unsafe { &mut *core::ptr::addr_of_mut!(MARKS) }
+    &mut ram::ram().marks
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -760,7 +759,7 @@ impl Ui {
             Guide::To(p, i) => {
                 let d = self.me.map(|m| dist(m, p)).unwrap_or(0);
                 let name = i.and_then(|i| marks().v.get(i)).map(|m| m.name()).unwrap_or("this place");
-                // (the name lives in MARKS, 'static)
+                // (the name lives in the markers, 'static: ram.rs)
                 (d, unsafe { core::mem::transmute::<&str, &'static str>(name) }, false)
             }
             Guide::Path { back } => {

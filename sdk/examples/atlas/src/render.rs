@@ -187,8 +187,11 @@ fn on_panel(p: (i32, i32), m: i32) -> bool {
 /// Points an area may have (the phone simplifies them to fit).
 pub const MAX_RING: usize = 512;
 
+/// An area's points while it is filled: the first part of the labels' boxes (`fill` runs before any label is placed,
+/// and never while one is).
 fn ring() -> &'static mut [(i16, i16); MAX_RING] {
-    &mut crate::ram::ram().draw.ring
+    const _: () = assert!(MAX_RING * 4 <= MAX_BOXES * 8);
+    unsafe { &mut *(crate::ram::ram().draw.boxes.as_mut_ptr() as *mut [(i16, i16); MAX_RING]) }
 }
 
 fn fill(s: &mut Dyn, pts: &[(i16, i16)], c: u16) {
@@ -381,14 +384,13 @@ pub fn rim_text(s: &mut impl Surface, t: &str, c: u16) {
 // only in steps of SNAP px) is placed, on or off the panel, in the same order: wherever a drag leaves the view, the
 // same labels win the same spots, nothing pops in or out. One under a button keeps its spot unseen.
 
-/// The cells labels take: GRID × GRID of CELL px (a bit each, in the memory the boxes list had).
-const GRID: i32 = 143;
-const CELL: i32 = 16;
-const HALF: i32 = GRID * CELL / 2;
-const GRID_BYTES: usize = 2560;
-const _: () = assert!((GRID * GRID) as usize <= GRID_BYTES * 8);
+/// Label boxes a frame holds (in the memory the area fill's points use between labels: 4.5 KB in all).
+const MAX_BOXES: usize = 576;
+/// The square's half side round its middle (px): every label in it is placed, on the panel or not (the canvas
+/// reaches ~362 px from the view's middle, the middle is at most SNAP / √2 from the square's).
+const HALF: i32 = 768;
 /// The square's middle moves in steps this big (px): within one step the labels are placed the same.
-const SNAP: i32 = 512;
+const SNAP: i32 = 256;
 /// Streets named this frame: a name again only this far (panel px, across) from where it already is, and along a
 /// street about every REPEAT.
 const MAX_PLACED: usize = 64;
@@ -400,14 +402,15 @@ type Box4 = (i32, i32, i32, i32);
 /// The drawing's buffers, kept in the icon's memory (ram.rs).
 #[repr(C)]
 pub struct Buffers {
-    ring: [(i16, i16); MAX_RING],
     bits: [u8; TW / 8 * TH],
-    grid: [u8; GRID_BYTES],
+    /// the labels' boxes this frame, as drawn less the square's middle (and an area's points while it fills)
+    boxes: [(i16, i16, i16, i16); MAX_BOXES],
     placed: [(u16, i16, i16); MAX_PLACED],
     pins: [((i16, i16), (i32, i32)); MAX_PINS],
 }
 
-/// Streets named this frame.
+/// Boxes taken and streets named this frame.
+static mut N_BOXES: usize = 0;
 static mut N_PLACED: usize = 0;
 /// This frame's square: its view (a frame point → px from the square's middle) and where that middle is drawn.
 static mut SQUARE: Option<(View, (i32, i32))> = None;
@@ -448,29 +451,24 @@ fn near_panel(p: (i32, i32)) -> bool {
     (p.0 - d.0).abs() < HALF && (p.1 - d.1).abs() < HALF
 }
 
-/// Takes all of `bs` if none overlaps a box taken before (they may overlap each other): the cells they cover, clipped
-/// to the square.
-#[inline(never)]
+/// Takes all of `bs` (as drawn) if none overlaps a box taken before (they may overlap each other). Kept less the
+/// square's middle: the same numbers whatever the view.
 fn take(bs: &[Box4]) -> bool {
     let d = unsafe { SQUARE.map_or((0, 0), |q| q.1) };
-    let g = &mut crate::ram::ram().draw.grid;
-    for set in [false, true] {
-        for &b in bs {
-            let c = |a: i32, o: i32| ((a - o + HALF) / CELL).clamp(0, GRID);
-            for y in c(b.1, d.1)..c(b.3 - 1, d.1) + 1 {
-                for x in c(b.0, d.0)..c(b.2 - 1, d.0) + 1 {
-                    let i = (y * GRID + x) as usize;
-                    if x == GRID || y == GRID {
-                        continue;
-                    }
-                    if set {
-                        g[i / 8] |= 1 << (i % 8);
-                    } else if g[i / 8] & 1 << (i % 8) != 0 {
-                        return false;
-                    }
-                }
-            }
-        }
+    let (b, n) = unsafe { (&mut crate::ram::ram().draw.boxes, &mut *core::ptr::addr_of_mut!(N_BOXES)) };
+    let rel = |x: Box4| (x.0 - d.0, x.1 - d.1, x.2 - d.0, x.3 - d.1);
+    let wide = |y: (i16, i16, i16, i16)| (i32::from(y.0), i32::from(y.1), i32::from(y.2), i32::from(y.3));
+    // all of them in one box first: most taken boxes are nowhere near (a street name is up to 16 boxes)
+    let all = bs.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |a, &x| (a.0.min(x.0), a.1.min(x.1), a.2.max(x.2), a.3.max(x.3)));
+    if *n + bs.len() > MAX_BOXES
+        || b[..*n].iter().any(|&y| hit(rel(all), wide(y)) && bs.iter().any(|&x| hit(rel(x), wide(y))))
+    {
+        return false;
+    }
+    for &x in bs {
+        let r = rel(x);
+        b[*n] = (r.0 as i16, r.1 as i16, r.2 as i16, r.3 as i16);
+        *n += 1;
     }
     true
 }
@@ -485,10 +483,10 @@ fn seen(keep: &[Box4], bs: &[Box4]) -> bool {
 /// A new frame's labels: nothing placed yet (Offline Maps places its cells' labels together, `labels` each).
 pub fn begin() {
     unsafe {
+        N_BOXES = 0;
         N_PLACED = 0;
         SQUARE = None;
     }
-    crate::ram::ram().draw.grid = [0; GRID_BYTES];
 }
 
 fn hash(t: &str) -> u16 {

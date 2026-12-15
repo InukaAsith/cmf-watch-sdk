@@ -2,7 +2,7 @@
 //! volume; Search (QWERTY or the rotary keyboard) and Up next as lists. The phone finds and fetches the songs;
 //! the watch plays them on its speaker and counts the progress itself (player.rs), so only sound crosses the link.
 
-use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
+use cmf_wp2_ui::dictate::{self, Dictate, Out as DictOut};
 use crate::model::{Change, Model, MAX_ROWS};
 use crate::player::{Player, Sink};
 use cmf_wp2_app::{Api, Event, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
@@ -19,12 +19,14 @@ use cmf_wp2_ui::{C, Surface};
 cmf_wp2_app::entry!(main);
 cmf_wp2_app::app_icon!();
 
-static mut MODEL: Model = Model::new();
 static mut PLAYER: Player = Player::new();
 
+/// The model, in the icon's memory after the small icon and the recording queue (main): not in the app's image.
+static mut MODEL_AT: *mut Model = core::ptr::null_mut();
+
 fn model() -> &'static mut Model {
-    // one app thread
-    unsafe { &mut *core::ptr::addr_of_mut!(MODEL) }
+    // one app thread; placed before anything asks
+    unsafe { &mut *MODEL_AT }
 }
 
 fn player() -> &'static mut Player {
@@ -1389,6 +1391,22 @@ fn main(api: &'static Api) -> i32 {
     api.touch_moves(true);
     // nothing else uses the icon's memory: the small icon lives there
     cmf_wp2_ui::logo::load_in_place(app_icon_ram());
+    // and after it, ~1 s of a recording queued for the phone (cmf_wp2_ui::dictate): not on the 8 KB stack
+    // then the model
+    let rec: &'static mut [[u8; dictate::MSG]] = {
+        let icon = app_icon_ram();
+        let at = (2 * cmf_wp2_ui::logo::SIDE * cmf_wp2_ui::logo::SIDE) as usize;
+        let n = dictate::RECORD_QUEUE;
+        let end = at + n * dictate::MSG;
+        let m = end + icon[end..].as_ptr().align_offset(core::mem::align_of::<Model>());
+        assert!(icon.len() >= m + core::mem::size_of::<Model>(), "the icon's memory holds the queue and the model");
+        unsafe {
+            let p = icon.as_mut_ptr().add(m) as *mut Model;
+            p.write(Model::new());
+            MODEL_AT = p;
+            core::slice::from_raw_parts_mut(icon.as_mut_ptr().add(at) as *mut [u8; dictate::MSG], n)
+        }
+    };
     let mut ui = Ui {
         api,
         s: Ink(api),
@@ -1415,6 +1433,7 @@ fn main(api: &'static Api) -> i32 {
             rep: Repeat::new(),
         dict: Dictate::new(),
     };
+    ui.dict.give_queue(rec);
     ui.send(b"R");
     if crate::brand::RECORDER {
         ui.draw();

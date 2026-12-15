@@ -605,6 +605,10 @@ fn main(api: &'static Api) -> i32 {
         ui.motor.mute = own().prefs & PREF_QUIET != 0;
         ui.merge();
     }
+    if crate::VOICE {
+        // WhatsApp's recordings: ~1 s queued for the phone, in the voice notes' store
+        ui.dict.give_queue(voice::rec_queue());
+    }
     ui.draw();
     let _ = api.send(b"R");
     // the phone may still be starting (iOS relaunching CMFX loses the first ask): ask again every 3 s until it
@@ -1981,6 +1985,10 @@ impl Ui {
         }
         self.motor.play(haptic::TICK);
         self.voice_from = self.screen;
+        if crate::VOICE {
+            // a note playing stops: the mic's queue is the notes' store
+            self.voice.stop(self.api);
+        }
         self.dict.start(self.api, false);
         self.go(Screen::Voice);
         true
@@ -2752,7 +2760,9 @@ impl Ui {
                         return self.go(Screen::Voice);
                     }
                     if b == 2 {
-                        // voice typing: the words come into the keyboard, to send or change
+                        // voice typing: the words come into the keyboard, to send or change (a note playing stops:
+                        // the mic's queue is the notes' store)
+                        self.voice.stop(self.api);
                         self.voice_from = Screen::Chat;
                         self.dict.start(self.api, false);
                         return self.go(Screen::Voice);
