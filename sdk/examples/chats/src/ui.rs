@@ -1522,14 +1522,31 @@ impl Ui {
         }
         if let Some((x, y, w, h)) = self.filter_box() {
             // the filter: its name, a dot each for the choices (the chosen one lit)
+            // the filter: an icon a choice (all, one person, two people), the chosen one lit
             rrect(s, x - 4, y - 4, w + 8, h + 8, (h + 8) / 2, BLACK, BLACK);
             rrect(s, x, y, w, h, h / 2, KEYC, BLACK);
-            let k = usize::from(self.filter).min(crate::FILTERS.len() - 1);
-            centre(s, x + w / 2, y + 6, crate::FILTERS[k], W);
             let n = crate::FILTERS.len() as i32;
+            let sw = w / n;
             for i in 0..n {
-                let c = if i as usize == k { ACCENT } else { Rgb(0x55, 0x55, 0x55) };
-                Surface::rect(s, x + w / 2 + (2 * i - n + 1) * 7 - 2, y + h - 11, 4, 4, c.rgb565());
+                let lit = i == i32::from(self.filter);
+                let (cx, cy) = (x + sw * i + sw / 2, y + h / 2);
+                let (ink, bg) = if lit { (BLACK, ACCENT) } else { (Rgb(0xC8, 0xC8, 0xC8), KEYC) };
+                if lit {
+                    rrect(s, x + sw * i + 3, y + 3, sw - 6, h - 6, (h - 6) / 2, ACCENT, KEYC);
+                }
+                match i {
+                    0 => {
+                        // all: four chats
+                        for (dx, dy) in [(-5, -5), (5, -5), (-5, 5), (5, 5)] {
+                            disc(s, cx + dx, cy + dy, 3, ink, bg);
+                        }
+                    }
+                    1 => person(s, cx, cy, ink, bg),
+                    _ => {
+                        person(s, cx - 5, cy - 1, ink, bg);
+                        person(s, cx + 6, cy + 1, ink, bg);
+                    }
+                }
             }
         }
     }
@@ -2629,8 +2646,9 @@ impl Ui {
                 }
                 if let Some((fx, fy, fw, fh)) = self.filter_box() {
                     if (fx - 6..fx + fw + 6).contains(&x) && (fy - 8..fy + fh + 8).contains(&y) {
-                        // the next filter: the phone sends its list
-                        self.filter = (self.filter + 1) % crate::FILTERS.len() as u8;
+                        // the filter tapped: the phone sends its list
+                        let n = crate::FILTERS.len() as i32;
+                        self.filter = ((x - fx) * n / fw).clamp(0, n - 1) as u8;
                         self.motor.play(haptic::TICK);
                         let _ = self.api.send(&[b'f', self.filter]);
                         self.list_scroll = 0;
@@ -2852,6 +2870,12 @@ fn text_w(msg: &Msg) -> i32 {
     } else {
         PLAIN_W
     }
+}
+
+/// WhatsApp's filter: a person (a head over shoulders), ~14 px.
+fn person(s: &mut impl Surface, x: i32, y: i32, ink: Rgb, bg: Rgb) {
+    disc(s, x, y - 4, 4, ink, bg);
+    rrect(s, x - 6, y + 2, 12, 8, 4, ink, bg);
 }
 
 /// Notes' icons, ~24 px: 0 a note (a page's lines), 1 a to-do (a ticked box), 2 a reminder (a clock).
