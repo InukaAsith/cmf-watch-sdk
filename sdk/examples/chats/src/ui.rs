@@ -15,6 +15,7 @@ use cmf_wp2_ui::repeat::Repeat;
 use cmf_wp2_ui::draw::{arc, disc, ring, rrect};
 use cmf_wp2_ui::geom::chord;
 use cmf_wp2_ui::haptic::{self, Motor};
+use cmf_wp2_ui::awake::Awake;
 use cmf_wp2_ui::motion::{isqrt, Fling};
 use cmf_wp2_ui::font::{self, centre, clip, fitted, wrap};
 use cmf_wp2_ui::text::{dots_centre, fit};
@@ -45,6 +46,56 @@ const OWN_ID: u8 = 0xC0;
 const CLEAN_ID: u8 = 0xBF;
 /// Notes' + New note, the phone's id for it too.
 const NEW_NOTE: u8 = 1;
+/// Notes, the watch's rows: its templates (TPL_ID + their place), + New list, Templates, the filter row, the
+/// Settings tab's rows (SET_ID + k).
+const TPL_ID: u8 = 0xD0;
+const NEW_LIST: u8 = 0xE0;
+const TEMPLATES: u8 = 0xE1;
+const FILTER_ROW: u8 = 0xE2;
+const SET_ID: u8 = 0xE8;
+/// Notes' Settings tab (after Notes, To-do, Reminders; the watch's, not the phone's).
+const SETTINGS_TAB: u8 = 3;
+/// A note's actions sheet: its first row's top, a row's pitch.
+const ACT_Y: i32 = 104;
+const ACT_PITCH: i32 = 62;
+/// Notes' settings (own.rs `prefs`): the sort (0 newest, 1 oldest, 2 A to Z), previews off, no confirm before a
+/// delete, no haptics, the templates made.
+const PREF_SORT: u8 = 3;
+const PREF_NO_PREVIEW: u8 = 4;
+const PREF_NO_CONFIRM: u8 = 8;
+const PREF_QUIET: u8 = 16;
+const PREF_SEEDED: u8 = 32;
+/// A note's colours (own.rs: bits 3–5 of its flags): Amber, Coral, Mint, Sky, Lavender, Slate.
+const COLOURS: [Rgb; 6] = [
+    Rgb(0xF5, 0xC5, 0x18),
+    Rgb(0xFF, 0x7F, 0x6E),
+    Rgb(0x5F, 0xD3, 0xA6),
+    Rgb(0x5A, 0xB4, 0xFF),
+    Rgb(0xB3, 0x9D, 0xFF),
+    Rgb(0x8A, 0x9B, 0xA8),
+];
+const COLOUR_NAMES: [&str; 6] = ["Amber", "Coral", "Mint", "Sky", "Lavender", "Slate"];
+/// The Templates button's first ones (Settings: Reset puts them back): title, flags, lines.
+const DEFAULT_TEMPLATES: [(&str, u8, &[&str]); 3] = [
+    ("Shopping", own::LIST, &["[ ] Milk", "[ ] Bread", "[ ] Eggs"]),
+    ("To-do", own::LIST, &["[ ] ", "[ ] "]),
+    ("Remember", 0, &["Don't forget:"]),
+];
+
+/// The parts one after another in `out`: their length (what doesn't fit is left out).
+fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
+    let mut k = 0;
+    for p in parts {
+        let n = p.len().min(out.len() - k);
+        out[k..k + n].copy_from_slice(&p[..n]);
+        k += n;
+    }
+    k
+}
+
+fn colour_of(flags: u8) -> usize {
+    usize::from(flags >> own::COLOUR_SHIFT) % COLOURS.len()
+}
 
 fn own() -> &'static mut own::Own {
     // SAFETY: one app thread
@@ -208,8 +259,8 @@ const HEAD_H: i32 = if crate::TABS.is_empty() { 96 } else { 110 };
 const LIST_TOP: i32 = HEAD_H + 8;
 /// Notes' tabs: one bar of segments, the chosen one in the accent
 const TAB_Y: i32 = 72;
-const TAB_W: i32 = 84;
-const TAB_X: i32 = C - TAB_W * 3 / 2;
+const TAB_W: i32 = if crate::TABS.len() > 3 { 76 } else { 84 };
+const TAB_X: i32 = C - TAB_W * crate::TABS.len() as i32 / 2;
 const CARD_H: i32 = 84;
 const PITCH: i32 = 94;
 // --- chat
@@ -227,6 +278,8 @@ const GAP: i32 = 10;
 const BTN_Y: i32 = if crate::VOICE { 416 } else { 424 };
 /// the list's + button (a new chat, note, mail)
 const NEW_Y: i32 = 414;
+/// The filter pill's width (WhatsApp: All / Chats / Groups).
+const FILTER_W: i32 = 104;
 /// the sync bar: light green, a step every SYNC_MS
 const SYNC: Rgb = Rgb(0x8E, 0xE6, 0xA8);
 const SYNC_MS: u32 = 60;
@@ -390,6 +443,8 @@ struct Ui {
     /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
     fling: Fling,
     caught: bool,
+    /// the screen kept on while the list, a chat, a picture or an answer is still coming
+    awake: Awake,
     /// WhatsApp: the message held (its menu: reactions, Reply), and the one the typing replies to
     menu: Option<u8>,
     /// the menu's second page: Delete for me / for everyone
@@ -411,6 +466,13 @@ struct Ui {
     own_open: Option<u16>,
     /// Notes: what the keyboard asks for: 0 more of the note, 1 a new note's title, 2 its text, 3 a new title
     ask: u8,
+    /// the list's filter: WhatsApp's All / Chats / Groups (its pill); Notes' All / Pinned / Lists (its row)
+    filter: u8,
+    /// Notes: the templates are the list (the Templates button), a note's actions are shown (held), the flags of
+    /// the note being made (a list)
+    tpl: bool,
+    acting: Option<u16>,
+    making: u8,
     own_synced: bool,
     /// WhatsApp's voice notes: the one playing; the recording under way is one (not voice typing)
     voice: voice::Voice,
@@ -478,6 +540,7 @@ fn main(api: &'static Api) -> i32 {
         dragged: None,
         fling: Fling::new(),
         caught: false,
+        awake: Awake::new(),
         menu: None,
         del: false,
         doomed: None,
@@ -489,6 +552,10 @@ fn main(api: &'static Api) -> i32 {
         syncing: false,
         tab: 0,
         own_open: None,
+        filter: 0,
+        tpl: false,
+        acting: None,
+        making: 0,
         ask: 0,
         own_synced: false,
         voice: voice::Voice::new(),
@@ -510,6 +577,7 @@ fn main(api: &'static Api) -> i32 {
         if n > 0 {
             own().load(&buf[..n as usize]);
         }
+        ui.motor.mute = own().prefs & PREF_QUIET != 0;
         ui.merge();
     }
     ui.draw();
@@ -569,6 +637,8 @@ fn main(api: &'static Api) -> i32 {
         }
         let paced = ui.due.then(|| FRAME_MS.saturating_sub(now.wrapping_sub(ui.shown_at)).max(1));
         ui.sync_step();
+        let loading = ui.loading();
+        ui.awake.loading(api, loading, now);
         let sync = (ui.sync_bar() && ui.screen == Screen::List).then_some(SYNC_MS);
         let wait = [ui.fling.wait(), ui.motor.wait(), flash, hold, again, asked, spin, paced, relist, sync, empty, ui.voice.wait().filter(|_| crate::VOICE)].into_iter().flatten().min().unwrap_or(u32::MAX);
         let wait = ui.dict.wait_ms(wait);
@@ -660,6 +730,11 @@ fn main(api: &'static Api) -> i32 {
                 ui.dial.cancel();
                 match ui.screen {
                     Screen::List if crate::DELETE && ui.doomed.take().is_some() => ui.draw(),
+                    Screen::List if crate::PLAIN && ui.acting.take().is_some() => ui.draw(),
+                    Screen::List if crate::PLAIN && core::mem::take(&mut ui.tpl) => {
+                        ui.merge();
+                        ui.draw()
+                    }
                     Screen::List if !model().picker.as_str().is_empty() => {
                         // out of the picker: the usual list
                         ui.ask_list();
@@ -765,7 +840,12 @@ fn main(api: &'static Api) -> i32 {
                     };
                     if let Some(id) = row {
                         ui.motor.play(haptic::TICK);
-                        ui.doomed = Some(id);
+                        match ui.own_uid(id).filter(|_| crate::PLAIN && !ui.tpl) {
+                            // the watch's note: its actions
+                            Some(uid) => ui.acting = Some(uid),
+                            None if crate::PLAIN && id >= NEW_LIST => {}
+                            None => ui.doomed = Some(id),
+                        }
                         ui.draw();
                     } else if let Some(i) = at {
                         // WhatsApp: a swipe across replies to it, a hold opens its menu
@@ -920,14 +1000,47 @@ impl Ui {
         }
         let (m, p, o) = (model(), phone(), own());
         let mut n = 0;
-        let mut put = |c: Chat, n: &mut usize| {
+        let put = |c: Chat, n: &mut usize| {
             if *n < ROWS {
-                m.chats[*n] = c;
+                model().chats[*n] = c;
                 *n += 1;
             }
         };
         let notes = self.tab == 0 && m.picker.as_str().is_empty();
-        for c in p.0[..p.1].iter().filter(|c| c.unread == NEW_ROW) {
+        let row = |id: u8, name: &[u8], preview: &[u8], n: &mut usize| {
+            let mut c = NO_CHAT;
+            c.id = id;
+            c.name.set(name);
+            c.preview.set(preview);
+            put(c, n);
+        };
+        if self.tpl {
+            // the Templates button: each a new note like it
+            let (uids, k) = o.templates();
+            for (i, &uid) in uids[..k].iter().enumerate() {
+                let l = o.item(uid, 1).unwrap_or(b"");
+                row(TPL_ID + i as u8, o.item(uid, 0).unwrap_or(b""), l.strip_prefix(own::TODO).unwrap_or(l), &mut n);
+            }
+            m.n_chats = n;
+            return;
+        }
+        if self.tab == SETTINGS_TAB {
+            let pr = o.prefs;
+            let on = |bit: u8| -> &[u8] { if pr & bit != 0 { b"Off" } else { b"On" } };
+            row(SET_ID, b"Sort notes", [&b"Newest first"[..], b"Oldest first", b"A to Z"][usize::from(pr & PREF_SORT).min(2)], &mut n);
+            row(SET_ID + 1, b"Previews", on(PREF_NO_PREVIEW), &mut n);
+            row(SET_ID + 2, b"Ask before deleting", on(PREF_NO_CONFIRM), &mut n);
+            row(SET_ID + 3, b"Haptics", on(PREF_QUIET), &mut n);
+            let mut t = [0u8; 40];
+            let k = join(&mut t, &[cmf_wp2_ui::text::int(o.templates().1 as i32, &mut [0; 11]).as_bytes(), b" saved \xC2\xB7 Reset"]);
+            row(SET_ID + 4, b"Templates", &t[..k], &mut n);
+            let k = join(&mut t, &[cmf_wp2_ui::text::int(o.count() as i32 - o.templates().1 as i32, &mut [0; 11]).as_bytes(), b" notes, ",
+                cmf_wp2_ui::text::int(((o.bytes() + 1023) / 1024) as i32, &mut [0; 11]).as_bytes(), b" KB \xC2\xB7 Clean up"]);
+            row(CLEAN_ID, b"Watch storage", &t[..k], &mut n);
+            m.n_chats = n;
+            return;
+        }
+        for c in p.0[..p.1].iter().filter(|c| c.unread == NEW_ROW && !(notes && c.id != NEW_NOTE)) {
             put(*c, &mut n);
         }
         if notes {
@@ -937,43 +1050,233 @@ impl Ui {
                 c.name.set(b"New note");
                 put(c, &mut n);
             }
-            let (uids, k) = o.uids();
-            for (i, &uid) in uids[..k].iter().enumerate() {
+            // + a list, + from a template (the buttons beside New note)
+            for (id, t) in [(NEW_LIST, &b"New list"[..]), (TEMPLATES, b"Templates")] {
                 let mut c = NO_CHAT;
-                c.id = OWN_ID + i as u8;
-                c.name.set(o.item(uid, 0).filter(|t| !t.is_empty()).unwrap_or(b"Untitled"));
-                c.preview.set(if !o.synced(uid) {
+                (c.id, c.unread) = (id, NEW_ROW);
+                c.name.set(t);
+                put(c, &mut n);
+            }
+            let (uids, k) = o.uids();
+            if k > 0 {
+                row(FILTER_ROW, [&b"Showing all notes"[..], b"Showing pinned", b"Showing lists"][usize::from(self.filter % 3)], b"Tap for all, pinned, lists", &mut n);
+            }
+            // pinned first, then as Settings sorts them (uids: newest first)
+            let pr = o.prefs;
+            let mut order = [0usize; own::MAX_NOTES];
+            let mut k2 = 0;
+            for i in 0..k {
+                let f = o.flags(uids[i]);
+                if (self.filter == 1 && f & own::PIN == 0) || (self.filter == 2 && f & own::LIST == 0) {
+                    continue;
+                }
+                order[k2] = i;
+                k2 += 1;
+            }
+            let before = |a: usize, b: usize| -> bool {
+                let (fa, fb) = (o.flags(uids[a]) & own::PIN, o.flags(uids[b]) & own::PIN);
+                if fa != fb {
+                    return fa > fb;
+                }
+                match pr & PREF_SORT {
+                    1 => a > b,
+                    2 => {
+                        let low = |u: u16| o.item(u, 0).unwrap_or(b"").iter().map(u8::to_ascii_lowercase);
+                        low(uids[a]).lt(low(uids[b]))
+                    }
+                    _ => a < b,
+                }
+            };
+            for x in 1..k2 {
+                let mut y = x;
+                while y > 0 && before(order[y], order[y - 1]) {
+                    order.swap(y, y - 1);
+                    y -= 1;
+                }
+            }
+            for &i in &order[..k2] {
+                let uid = uids[i];
+                let mut t = [0u8; 40];
+                let preview: &[u8] = if pr & PREF_NO_PREVIEW != 0 {
+                    b""
+                } else if o.flags(uid) & own::LIST != 0 {
+                    // a checklist: how far it is
+                    let (mut done, mut all) = (0, 0);
+                    for j in 1..o.items(uid) {
+                        let l = o.item(uid, j).unwrap_or(b"");
+                        all += 1;
+                        done += i32::from(l.starts_with(own::DONE));
+                    }
+                    let k = join(&mut t, &[cmf_wp2_ui::text::int(done, &mut [0; 11]).as_bytes(), b"/", cmf_wp2_ui::text::int(all, &mut [0; 11]).as_bytes(), b" done"]);
+                    &t[..k]
+                } else if !o.synced(uid) {
                     b"Not synced yet"
                 } else {
                     o.item(uid, 1).unwrap_or(b"No text yet")
-                });
-                put(c, &mut n);
+                };
+                row(OWN_ID + i as u8, o.item(uid, 0).filter(|t| !t.is_empty()).unwrap_or(b"Untitled"), preview, &mut n);
             }
         }
         for c in p.0[..p.1].iter().filter(|c| c.unread != NEW_ROW) {
             put(*c, &mut n);
-        }
-        if notes && o.count() > 0 {
-            let mut c = NO_CHAT;
-            c.id = CLEAN_ID;
-            c.name.set(b"Watch storage");
-            let mut t = [0u8; 40];
-            let mut k = 0;
-            for part in [cmf_wp2_ui::text::int(o.count() as i32, &mut [0; 11]).as_bytes(), if o.count() == 1 { b" note, " } else { b" notes, " },
-                         cmf_wp2_ui::text::int(((o.bytes() + 1023) / 1024) as i32, &mut [0; 11]).as_bytes(), b" KB \xC2\xB7 Clean up"] {
-                t[k..k + part.len()].copy_from_slice(part);
-                k += part.len();
-            }
-            c.preview.set(&t[..k]);
-            put(c, &mut n);
         }
         m.n_chats = n;
     }
 
     /// The watch's note behind list id `id`.
     fn own_uid(&self, id: u8) -> Option<u16> {
-        let (uids, k) = own().uids();
-        id.checked_sub(OWN_ID).map(usize::from).filter(|&i| i < k).map(|i| uids[i])
+        let (base, (uids, k)) = if id >= TPL_ID { (TPL_ID, own().templates()) } else { (OWN_ID, own().uids()) };
+        id.checked_sub(base).map(usize::from).filter(|&i| i < k).map(|i| uids[i])
+    }
+
+    /// Notes: what's sent for the watch's notes (an item changed), saved, the list again.
+    fn own_sync(&mut self) {
+        let api = self.api;
+        own().sync(|m| {
+            let _ = api.send(m);
+        });
+        self.own_changed();
+    }
+
+    /// Notes: a checklist line ticked or unticked (item k of note uid).
+    fn tick_own(&mut self, uid: u16, k: usize) {
+        let mut b = [0u8; own::ITEM_MAX];
+        let t = own().item(uid, k).unwrap_or(b"");
+        let (on, rest) = if let Some(r) = t.strip_prefix(own::TODO) { (true, r) } else { (false, t.strip_prefix(own::DONE).unwrap_or(t)) };
+        let n = join(&mut b, &[if on { own::DONE } else { own::TODO }, rest]);
+        own().set_item(uid, k, &b[..n]);
+        self.own_sync();
+        self.show_own(uid);
+        self.motor.play(if on { haptic::DONE } else { haptic::TICK });
+        self.refresh();
+    }
+
+    /// Notes: a note made a checklist (each line to do) or a checklist a note (the boxes gone).
+    fn convert_own(&mut self, uid: u16) {
+        let o = own();
+        let f = o.flags(uid);
+        let to_list = f & own::LIST == 0;
+        let mut b = [0u8; own::ITEM_MAX];
+        for k in 1..o.items(uid) {
+            let t = o.item(uid, k).unwrap_or(b"");
+            let boxed = t.starts_with(own::TODO) || t.starts_with(own::DONE);
+            let n = match (to_list, boxed) {
+                (true, false) => join(&mut b, &[own::TODO, t]),
+                (false, true) => join(&mut b, &[&t[4..]]),
+                _ => continue,
+            };
+            o.set_item(uid, k, &b[..n]);
+        }
+        o.set_flags(uid, f ^ own::LIST);
+        self.own_sync();
+    }
+
+    /// Notes: the Templates button's first ones, when there are none yet (or Settings' Reset: the saved ones go).
+    fn seed_templates(&mut self, reset: bool) {
+        let o = own();
+        if !reset && o.prefs & PREF_SEEDED != 0 {
+            return;
+        }
+        if reset {
+            loop {
+                let (t, k) = o.templates();
+                if k == 0 {
+                    break;
+                }
+                o.delete(t[0]);
+            }
+        }
+        for (title, f, lines) in DEFAULT_TEMPLATES {
+            let Some(uid) = o.create(title.as_bytes()) else { break };
+            o.set_flags(uid, f | own::TEMPLATE);
+            for l in lines {
+                o.append(uid, l.as_bytes());
+            }
+        }
+        o.prefs |= PREF_SEEDED;
+        self.own_changed();
+    }
+
+    /// Notes: a Settings row tapped: the next of its choices.
+    fn setting(&mut self, k: u8) {
+        let o = own();
+        match k {
+            0 => o.prefs = (o.prefs & !PREF_SORT) | ((o.prefs & PREF_SORT) + 1) % 3,
+            1 => o.prefs ^= PREF_NO_PREVIEW,
+            2 => o.prefs ^= PREF_NO_CONFIRM,
+            3 => o.prefs ^= PREF_QUIET,
+            _ => self.seed_templates(true),
+        }
+        o.dirty = true;
+        self.motor.mute = o.prefs & PREF_QUIET != 0;
+        self.motor.play(haptic::TICK);
+        self.own_changed();
+        self.draw();
+    }
+
+    /// Notes: a note's actions (held in the list): Pin, its colour, a list or a note, kept as a template, Delete.
+    fn draw_acting(&mut self, uid: u16) {
+        let mut s = Dot(self.api);
+        Surface::rect(&mut s, 0, 0, 466, 466, 0);
+        let o = own();
+        let f = o.flags(uid);
+        let (t, _) = font::clip(core::str::from_utf8(o.item(uid, 0).unwrap_or(b"")).unwrap_or(""), 280);
+        centre(&mut s, C, 66, t, ACCENT.rgb565());
+        let mut c = [0u8; 24];
+        let k = join(&mut c, &[b"Colour: ", COLOUR_NAMES[colour_of(f)].as_bytes()]);
+        let rows = [
+            if f & own::PIN != 0 { "Unpin" } else { "Pin to top" },
+            core::str::from_utf8(&c[..k]).unwrap_or(""),
+            if f & own::LIST != 0 { "Make a note" } else { "Make a checklist" },
+            "Save as template",
+            "Delete",
+        ];
+        for (k, t) in rows.iter().enumerate() {
+            let y = ACT_Y + k as i32 * ACT_PITCH;
+            rrect(&mut s, C - 130, y, 260, ACT_PITCH - 10, (ACT_PITCH - 10) / 2, if k == 4 { RED } else { KEYC }, BLACK);
+            if k == 1 {
+                disc(&mut s, C - 100, y + (ACT_PITCH - 10) / 2, 10, COLOURS[colour_of(f)], KEYC);
+            }
+            centre(&mut s, C, y + 13, t, W);
+        }
+    }
+
+    fn acting_tap(&mut self, uid: u16, y: i32) {
+        let k = (y - ACT_Y).div_euclid(ACT_PITCH);
+        let o = own();
+        let f = o.flags(uid);
+        self.motor.play(haptic::TICK);
+        match k {
+            0 => o.set_flags(uid, f ^ own::PIN),
+            1 => o.set_flags(uid, (f & !(7 << own::COLOUR_SHIFT)) | (((colour_of(f) + 1) % COLOURS.len()) as u8) << own::COLOUR_SHIFT),
+            2 => self.convert_own(uid),
+            3 => {
+                let ok = o.copy(uid, own::TEMPLATE | (f & own::LIST)).is_some();
+                self.motor.play(if ok { haptic::DONE } else { haptic::DOUBLE });
+                self.acting = None;
+            }
+            4 => {
+                self.acting = None;
+                if o.prefs & PREF_NO_CONFIRM != 0 {
+                    o.delete(uid);
+                    self.motor.play(haptic::DONE);
+                } else {
+                    let (uids, n) = o.uids();
+                    if let Some(i) = uids[..n].iter().position(|&u| u == uid) {
+                        self.doomed = Some(OWN_ID + i as u8);
+                    }
+                }
+            }
+            _ => {
+                if y < ACT_Y {
+                    return;
+                }
+                self.acting = None;
+            }
+        }
+        self.own_changed();
+        self.list_scroll = self.list_scroll.min(self.list_max());
+        self.draw();
     }
 
     /// The watch's note `uid` into the open chat.
@@ -988,7 +1291,13 @@ impl Ui {
         model().apply(&b[..2 + t.len()]);
         for j in 1..o.items(uid) {
             let t = o.item(uid, j).unwrap_or(&[]);
-            b[..3].copy_from_slice(&[b'A', 0, 0]);
+            // a checklist's line: its box (kind 3 to do, 4 done), not its `[ ] `
+            let (kind, t) = match (t.strip_prefix(own::TODO), t.strip_prefix(own::DONE)) {
+                (Some(r), _) => (3, r),
+                (_, Some(r)) => (4, r),
+                _ => (0, t),
+            };
+            b[..3].copy_from_slice(&[b'A', 0, kind]);
             b[3..3 + t.len()].copy_from_slice(t);
             model().apply(&b[..3 + t.len()]);
         }
@@ -1024,6 +1333,7 @@ impl Ui {
             _ if text.starts_with("\u{2022} ".as_bytes()) && text != "\u{2022} Delete note".as_bytes() => false,
             None if id == NEW_NOTE => match o.create(text) {
                 Some(uid) => {
+                    o.set_flags(uid, core::mem::take(&mut self.making));
                     o.ask(uid, 0, send);
                     self.show_own(uid);
                     false
@@ -1038,18 +1348,20 @@ impl Ui {
                 self.motor.play(haptic::DONE);
                 return self.go(Screen::List);
             }
-            Some(uid) => match o.append(uid, text) {
-                Some(k) => {
-                    o.ask(uid, k, send);
-                    let mut b = [0u8; 3 + own::ITEM_MAX];
-                    let t = o.item(uid, k).unwrap_or(&[]);
-                    b[..3].copy_from_slice(&[b'A', 0, 0]);
-                    b[3..3 + t.len()].copy_from_slice(t);
-                    model().apply(&b[..3 + t.len()]);
-                    false
+            Some(uid) => {
+                // a checklist's line: one more to do
+                let mut b = [0u8; own::ITEM_MAX];
+                let list = o.flags(uid) & own::LIST != 0 && !text.starts_with(own::TODO) && !text.starts_with(own::DONE);
+                let n = join(&mut b, &[if list { own::TODO } else { b"" }, text]);
+                match o.append(uid, &b[..n]) {
+                    Some(k) => {
+                        o.ask(uid, k, send);
+                        self.show_own(uid);
+                        false
+                    }
+                    None => true,
                 }
-                None => true,
-            },
+            }
             None => false,
         };
         if full {
@@ -1115,6 +1427,7 @@ impl Ui {
         self.due = false;
         match self.screen {
             Screen::List if let Some(id) = self.doomed.filter(|_| crate::DELETE) => self.draw_doomed(id),
+            Screen::List if let Some(uid) = self.acting.filter(|_| crate::PLAIN) => self.draw_acting(uid),
             Screen::List => self.draw_list(),
             Screen::Chat => self.draw_chat(),
             Screen::Quick => self.draw_quick(),
@@ -1164,9 +1477,26 @@ impl Ui {
         (v, n)
     }
 
-    /// The k-th button's centre.
+    /// The k-th button's centre (left of the filter pill, with one).
     fn new_x(k: usize, n: usize) -> i32 {
-        C + (2 * k as i32 - n as i32 + 1) * 33
+        C + (2 * k as i32 - n as i32 + 1) * 33 - if crate::FILTERS.is_empty() { 0 } else { FILTER_W / 2 + 6 }
+    }
+
+    /// WhatsApp's filter pill (All / Chats / Groups) right of the + buttons: its box, none in a picker.
+    fn filter_box(&self) -> Option<(i32, i32, i32, i32)> {
+        let (_, n) = self.news();
+        (!crate::FILTERS.is_empty() && n > 0).then(|| (Self::new_x(n - 1, n) + 40, NEW_Y - 24, FILTER_W, 48))
+    }
+
+    /// Waiting for the phone: the list or the open chat not here yet, the catch-up, a picture, an answer.
+    fn loading(&self) -> bool {
+        let m = model();
+        self.sync_bar()
+            || self.spinning()
+            || self.pending.is_some()
+            || self.thinking
+            || (!crate::PLAIN && self.screen == Screen::List && m.n_chats == 0)
+            || (self.screen == Screen::Chat && m.n_msgs == 0 && !m.headed)
     }
 
     fn sync_bar(&self) -> bool {
@@ -1176,7 +1506,7 @@ impl Ui {
 
     /// The buttons at the bottom, over the cards: +, then a ticked box (a to-do list), a clock (a reminder).
     fn new_button(&self, s: &mut impl Surface) {
-        let (_, n) = self.news();
+        let (ids, n) = self.news();
         for k in 0..n {
             let x = Self::new_x(k, n);
             let y = NEW_Y;
@@ -1187,7 +1517,19 @@ impl Ui {
                     Surface::rect(s, x - 11, y - 2, 22, 4, 0);
                     Surface::rect(s, x - 2, y - 11, 4, 22, 0);
                 }
-                k => icon(s, k as u8, x, y, BLACK, ACCENT),
+                k => icon(s, if crate::PLAIN && ids[k] == TEMPLATES { 4 } else { k as u8 }, x, y, BLACK, ACCENT),
+            }
+        }
+        if let Some((x, y, w, h)) = self.filter_box() {
+            // the filter: its name, a dot each for the choices (the chosen one lit)
+            rrect(s, x - 4, y - 4, w + 8, h + 8, (h + 8) / 2, BLACK, BLACK);
+            rrect(s, x, y, w, h, h / 2, KEYC, BLACK);
+            let k = usize::from(self.filter).min(crate::FILTERS.len() - 1);
+            centre(s, x + w / 2, y + 6, crate::FILTERS[k], W);
+            let n = crate::FILTERS.len() as i32;
+            for i in 0..n {
+                let c = if i as usize == k { ACCENT } else { Rgb(0x55, 0x55, 0x55) };
+                Surface::rect(s, x + w / 2 + (2 * i - n + 1) * 7 - 2, y + h - 11, 4, 4, c.rgb565());
             }
         }
     }
@@ -1231,7 +1573,7 @@ impl Ui {
         // the heading over whatever scrolled under it, and the scroll dots on the right rim
         Surface::rect(&mut s, 0, 0, 466, HEAD_H, 0);
         let picker = model().picker.as_str();
-        logo::title(&mut s, 30, if !picker.is_empty() { picker } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
+        logo::title(&mut s, 30, if !picker.is_empty() { picker } else if crate::PLAIN && self.tpl { "Templates" } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
         self.unread_line(&mut s);
         self.scroll_dots(self.list_scroll, self.list_max());
     }
@@ -1311,8 +1653,12 @@ impl Ui {
             } else if status {
                 ring(&mut s, ax, ay, 25, 27, RED, CARD);
             } else {
-                disc(&mut s, ax, ay, 27, if unread > 0 { ACCENT } else { CARD }, CARD);
-                disc(&mut s, ax, ay, if unread > 0 { 24 } else { 27 }, avatar(c.name.as_str()), if unread > 0 { ACCENT } else { CARD });
+                // Notes: the watch's note in its colour, a ring of the accent when pinned
+                let f = if crate::PLAIN { self.own_uid(c.id).map(|u| own().flags(u)) } else { None };
+                let lit = f.map_or(unread > 0, |f| f & own::PIN != 0);
+                let fill = f.map_or(avatar(c.name.as_str()), |f| COLOURS[colour_of(f)]);
+                disc(&mut s, ax, ay, 27, if lit { ACCENT } else { CARD }, CARD);
+                disc(&mut s, ax, ay, if lit { 23 } else { 27 }, fill, if lit { ACCENT } else { CARD });
             }
             if m.face(c.id).is_none() || status {
                 let mut b = [0u8; 4];
@@ -1524,7 +1870,7 @@ impl Ui {
                 // the title too: a picker came, or went
                 Surface::rect(&mut s, 0, 0, 466, HEAD_H, 0);
                 let picker = model().picker.as_str();
-                logo::title(&mut s, 30, if !picker.is_empty() { picker } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
+                logo::title(&mut s, 30, if !picker.is_empty() { picker } else if crate::PLAIN && self.tpl { "Templates" } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
                 self.unread_line(&mut s);
                 self.scroll_dots(self.list_scroll, self.list_max());
             }
@@ -1623,7 +1969,7 @@ impl Ui {
         let to = if crate::ASSISTANT { "Gemini" } else { m.open.and_then(|id| m.chat(id)).map(|c| c.name.as_str()).unwrap_or("") };
         // a reply: what it answers
         let (lead, to) = match self.reply.and_then(|i| m.msgs.get(usize::from(i))) {
-            Some(r) if crate::VOICE => ("Reply ", if r.text.as_str().is_empty() { "Photo" } else { r.text.as_str() }),
+            Some(r) if crate::VOICE => ("Reply ", if r.text.as_str().is_empty() { "Photo" } else { quote(r).1 }),
             // Notes: what is asked for
             _ if crate::PLAIN && self.ask == 1 => ("New note: ", "title"),
             _ if crate::PLAIN && self.ask == 2 => ("New note: ", "text"),
@@ -2222,6 +2568,9 @@ impl Ui {
     }
 
     fn tap(&mut self, x: i32, y: i32) {
+        if let Some(uid) = self.acting.filter(|_| crate::PLAIN && self.screen == Screen::List) {
+            return self.acting_tap(uid, y);
+        }
         if let Some(id) = self.doomed.take().filter(|_| crate::DELETE) {
             if (x - C).abs() < 130 && (240..300).contains(&y) && crate::PLAIN && (id == CLEAN_ID || self.own_uid(id).is_some()) {
                 // the watch's: cleaned up (the phone keeps them), or deleted (the phone told)
@@ -2262,8 +2611,13 @@ impl Ui {
                         // another tab: the phone sends its list (and its + makes one of those)
                         self.tab = k as u8;
                         self.motor.play(haptic::TICK);
-                        let _ = self.api.send(&[b'f', self.tab]);
+                        if !(crate::PLAIN && self.tab == SETTINGS_TAB) {
+                            let _ = self.api.send(&[b'f', self.tab]);
+                        }
                         self.list_scroll = 0;
+                        if crate::PLAIN {
+                            self.tpl = false;
+                        }
                         if crate::PLAIN {
                             // the watch's notes only under Notes; the phone's rows of the last tab till its come
                             phone().1 = 0;
@@ -2273,16 +2627,38 @@ impl Ui {
                     }
                     return;
                 }
+                if let Some((fx, fy, fw, fh)) = self.filter_box() {
+                    if (fx - 6..fx + fw + 6).contains(&x) && (fy - 8..fy + fh + 8).contains(&y) {
+                        // the next filter: the phone sends its list
+                        self.filter = (self.filter + 1) % crate::FILTERS.len() as u8;
+                        self.motor.play(haptic::TICK);
+                        let _ = self.api.send(&[b'f', self.filter]);
+                        self.list_scroll = 0;
+                        self.list_ask = self.api.now();
+                        return self.draw();
+                    }
+                }
                 let (news, n) = self.news();
                 let hit = (0..n).find(|&k| (x - Self::new_x(k, n)).pow(2) + (y - NEW_Y).pow(2) <= 32 * 32);
                 if let Some(id) = hit.map(|k| news[k]) {
                     if crate::PLAIN {
                         self.own_open = None;
                     }
-                    if crate::PLAIN && self.tab == 0 && id == NEW_NOTE {
-                        // a note of the watch's, no phone needed: the keyboard asks its title, then its text
+                    if crate::PLAIN && id == TEMPLATES {
+                        // the templates as the list (the crown button: the notes again)
                         self.motor.play(haptic::TICK);
-                        model().apply(b"H\x01New note");
+                        self.seed_templates(false);
+                        self.tpl = true;
+                        self.list_scroll = 0;
+                        self.merge();
+                        return self.draw();
+                    }
+                    if crate::PLAIN && self.tab == 0 && matches!(id, NEW_NOTE | NEW_LIST) {
+                        // a note (a checklist) of the watch's, no phone needed: the keyboard asks its title, then its
+                        // text (its first line to do)
+                        self.motor.play(haptic::TICK);
+                        self.making = if id == NEW_LIST { own::LIST } else { 0 };
+                        model().apply(if id == NEW_LIST { b"H\x01New list" } else { b"H\x01New note" });
                         self.head_at = self.api.now();
                         self.ask = 1;
                         self.n_typed = 0;
@@ -2315,6 +2691,35 @@ impl Ui {
                 let id = m.chats[i].id;
                 if crate::PLAIN {
                     self.own_open = None;
+                    if id >= SET_ID {
+                        return self.setting(id - SET_ID);
+                    }
+                    if id == FILTER_ROW {
+                        self.filter = (self.filter + 1) % 3;
+                        self.motor.play(haptic::TICK);
+                        self.merge();
+                        self.list_scroll = 0;
+                        return self.draw();
+                    }
+                    if self.tpl {
+                        // a template: a new note like it
+                        let Some(t) = self.own_uid(id) else { return };
+                        let f = own().flags(t) & own::LIST;
+                        self.tpl = false;
+                        match own().copy(t, f) {
+                            Some(uid) => {
+                                self.own_sync();
+                                self.show_own(uid);
+                                self.motor.play(haptic::DONE);
+                                return self.go(Screen::Chat);
+                            }
+                            None => {
+                                self.motor.play(haptic::DOUBLE);
+                                self.merge();
+                                return self.draw();
+                            }
+                        }
+                    }
                     if id == CLEAN_ID {
                         self.motor.play(haptic::TICK);
                         self.doomed = Some(id);
@@ -2370,7 +2775,11 @@ impl Ui {
                                 self.refresh();
                                 return;
                             }
-                            if crate::PLAIN && self.own_open.is_some() {
+                            if let Some(uid) = self.own_open.filter(|_| crate::PLAIN) {
+                                // the watch's checklist: ticked here (item i + 1: its title is item 0)
+                                if matches!(m.msgs[i].kind, 3 | 4) {
+                                    self.tick_own(uid, i + 1);
+                                }
                                 return;
                             }
                             let _ = self.api.send(&[b't', i as u8]);
@@ -2466,19 +2875,51 @@ fn icon(s: &mut impl Surface, k: u8, x: i32, y: i32, ink: Rgb, bg: Rgb) {
                 Surface::rect(s, x - 3 + j, y + 2 - j, 3, 3, c);
             }
         }
-        _ => {
+        2 => {
             ring(s, x, y, 9, 12, ink, bg);
             Surface::rect(s, x - 1, y - 7, 3, 8, c);
             Surface::rect(s, x - 1, y - 1, 7, 3, c);
+        }
+        3 => {
+            // settings: a cog (a ring, eight teeth)
+            ring(s, x, y, 4, 8, ink, bg);
+            for (dx, dy) in [(0, -11), (0, 11), (-11, 0), (11, 0), (-8, -8), (8, 8), (-8, 8), (8, -8)] {
+                Surface::rect(s, x + dx - 2, y + dy - 2, 5, 5, c);
+            }
+        }
+        _ => {
+            // templates: two pages, one behind the other
+            for (ox, oy) in [(-4, -4), (3, 3)] {
+                for (rx, ry, rw, rh) in [(-7, -9, 14, 2), (-7, 7, 14, 2), (-7, -9, 2, 18), (5, -9, 2, 18)] {
+                    Surface::rect(s, x + ox + rx, y + oy + ry, rw, rh, c);
+                }
+            }
         }
     }
 }
 
 fn lines(msg: &Msg) -> Lines<'_> {
     let mut l = [""; 8];
-    let n = wrap(msg.text.as_str(), text_w(msg), &mut l);
+    let n = wrap(quote(msg).1, text_w(msg), &mut l);
     Lines { l, n }
 }
+
+/// WhatsApp: a reply's text starts with what it answers, `\x1E who \x1F text \x1E` (the phone, from WhatsApp's
+/// quote): (who, quoted) and the reply's own text.
+fn quote(msg: &Msg) -> (Option<(&str, &str)>, &str) {
+    let t = msg.text.as_str();
+    if crate::VOICE && msg.kind == 0 {
+        if let Some(r) = t.strip_prefix('\u{1E}') {
+            if let Some((q, body)) = r.split_once('\u{1E}') {
+                return (Some(q.split_once('\u{1F}').unwrap_or(("", q))), body);
+            }
+        }
+    }
+    (None, t)
+}
+
+/// A quote's box at the top of its reply: who, then the quoted line.
+const QUOTE_H: i32 = 2 * LINE + 14;
 
 /// WhatsApp's reactions, as the watch's emoji font has them: 👍 💗 (❤) 😂 😱 (😮) 😭 (😢) 🙏; the phone swaps
 /// the stand-ins for WhatsApp's own both ways
@@ -2497,7 +2938,7 @@ fn bubble_h(msg: &Msg) -> i32 {
     (if crate::VOICE && msg.react != 0 { REACT_H } else { 0 }) + match msg.img.filter(|i| i.ok) {
         Some(img) => img.size().1 + if msg.text.as_str().is_empty() { 0 } else { LINE + 8 },
         None if crate::PLAIN => lines(msg).n.max(1) as i32 * LINE + if matches!(msg.kind, 3 | 4) { 12 } else { 2 },
-        None => lines(msg).n.max(1) as i32 * LINE + 20,
+        None => lines(msg).n.max(1) as i32 * LINE + 20 + if quote(msg).0.is_some() { QUOTE_H } else { 0 },
     }
 }
 
@@ -2610,8 +3051,11 @@ fn draw_bubble(s: &mut Band, m: &Model, msg: &Msg, top: i32, playing: bool) {
     };
     let ls = if placeholder.is_empty() { lines(msg) } else { Lines { l: [placeholder, "", "", "", "", "", "", ""], n: 1 } };
     let n = ls.n.max(1);
-    let widest = ls.l[..n].iter().map(|l| font::width(l)).max().unwrap_or(0).min(TEXT_W);
-    let (w, h) = (if msg.pic == 1 && matches!(msg.kind, 1 | 2) { SPIN_W } else { widest.max(24) + 32 }, n as i32 * LINE + 18);
+    let q = quote(msg).0;
+    let qw = q.map_or(0, |(who, t)| font::width(who).max(font::width(t)) + 20);
+    let widest = ls.l[..n].iter().map(|l| font::width(l)).max().unwrap_or(0).max(qw).min(TEXT_W);
+    let qh = if q.is_some() { QUOTE_H } else { 0 };
+    let (w, h) = (if msg.pic == 1 && matches!(msg.kind, 1 | 2) { SPIN_W } else { widest.max(24) + 32 }, n as i32 * LINE + 18 + qh);
     let x = if msg.me { BUBBLE_X1 - w } else { BUBBLE_X0 };
     let (fill, ink) = if msg.me { (MINE, W) } else { (THEIRS, W) };
     surround(s, x, top, w, h, 20);
@@ -2620,9 +3064,17 @@ fn draw_bubble(s: &mut Band, m: &Model, msg: &Msg, top: i32, playing: bool) {
         Surface::rect(s, 0, top + h, 466, rest, 0);
     }
     rrect(s, x, top, w, h, 20, fill, BLACK);
+    if let Some((who, t)) = q {
+        // what it answers: a darker box, a bar down its left, the name in the accent, the line in grey
+        let dark = Rgb(fill.0 / 2, fill.1 / 2, fill.2 / 2);
+        rrect(s, x + 8, top + 8, w - 16, QUOTE_H - 6, 10, dark, fill);
+        Surface::rect(s, x + 8, top + 12, 4, QUOTE_H - 14, ACCENT.rgb565());
+        fitted(s, x + 20, top + 11, if who.is_empty() { "Reply" } else { who }, w - 36, ACCENT.rgb565());
+        fitted(s, x + 20, top + 11 + LINE, t, w - 36, GREY);
+    }
     for (i, l) in ls.l[..n].iter().enumerate() {
         let c = if placeholder.is_empty() { ink } else { GREY };
-        fitted(s, x + 16, top + 8 + i as i32 * LINE, l, TEXT_W, c);
+        fitted(s, x + 16, top + 8 + qh + i as i32 * LINE, l, TEXT_W, c);
     }
     if msg.me && !crate::ASSISTANT {
         // at the top, left of our bubble: . delivered, .. read (blue)

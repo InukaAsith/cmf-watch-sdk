@@ -20,6 +20,7 @@ use cmf_wp2_app::storage::{Clean, Cleaned};
 use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, GPS, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::draw::{disc, line, ring, rrect};
+use cmf_wp2_ui::awake::Awake;
 use cmf_wp2_ui::font;
 use cmf_wp2_ui::haptic::{self, Motor};
 use cmf_wp2_ui::motion::{cos, sin};
@@ -130,6 +131,8 @@ struct Incoming {
 }
 
 struct Ui {
+    /// the screen kept on while a map is saved from the phone or its cells are still being read
+    awake: Awake,
     api: &'static Api,
     s: &'static Api,
     /// the map drawn once, its window copied to each frame (atlas canvas.rs); None: drawn every frame as before
@@ -549,10 +552,12 @@ impl Ui {
         let mut name = [0u8; 20];
         unsafe { *core::ptr::addr_of_mut!(N_SHOWN) = 0 };
         // the cells' ground, water, parks and roads; then their names together, the finest level's first (placed
-        // once over all the cells, as Maps places its own: fixed on the map, not torn at a cell's edge)
+        // once over all the cells, as Maps places its own: fixed on the map, not torn at a cell's edge): every
+        // cell's area names and places, then every cell's street names (a street of one cell never takes a place's
+        // spot in the next, whichever cells the view starts from)
         render::draw_over(true);
         render::begin();
-        for pass in 0..2 {
+        for pass in 0..3 {
         for li in first..=l {
             let li = if pass == 0 { li } else { l + first - li };
             let lv = p.levels[li];
@@ -583,9 +588,11 @@ impl Ui {
                     if scene().total == 0 {
                         continue;
                     }
-                    if pass == 1 {
-                        render::labels(&mut s, scene(), v, &KEEP);
-                        keep_pins();
+                    if pass > 0 {
+                        render::labels(&mut s, scene(), v, &KEEP, if pass == 1 { render::PLACES } else { render::STREETS });
+                        if pass == 1 {
+                            keep_pins();
+                        }
                         continue;
                     }
                     if li > first && v.heading == 0 {
@@ -1771,6 +1778,7 @@ fn main(api: &'static Api) -> i32 {
         trip: Trip::new(),
         watch_only: false,
         clean: None,
+        awake: Awake::new(),
         clean_for_phone: false,
         dirty: true,
         near: None,
@@ -1801,6 +1809,8 @@ fn main(api: &'static Api) -> i32 {
         // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
         api.swipe_back(ui.screen == Screen::Keys);
         let loading = ui.near.as_ref().is_some_and(|n| n.loading());
+        let busy = loading || ui.loading.is_some() || ui.clean.is_some() || ui.missing;
+        ui.awake.loading(api, busy, api.now());
         let e = api.event(if ui.clean.is_some() || loading { 0 } else { ui.wait() });
         // the map round you, a few cells between frames; a redraw when the view was waiting for them
         if let (Some(nr), Some(p)) = (ui.near.as_mut(), ui.pack) {

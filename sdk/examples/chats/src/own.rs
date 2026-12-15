@@ -11,7 +11,11 @@
 //!   the watch's when the phone had all of it.
 //!
 //! Every ask is idempotent: the watch sends again whatever is not acknowledged, at each start and whenever the
-//! phone is back.
+//! phone is back. An item changed in place (a checklist line ticked, a note turned into a list) is sent again as
+//! `w uid k`: the phone puts it in its place.
+//!
+//! Kept on the watch only: each note's flags (pinned, a list, its colour; a template, which never goes to the phone)
+//! and Notes' settings (`prefs`), after the notes in the blob.
 
 /// Bytes of the notes (the blob is STORE_MAX: these, the deleted ones and a header).
 pub const CAP: usize = 3900;
@@ -21,6 +25,16 @@ const GONE_MAX: usize = 16;
 pub const ITEM_MAX: usize = 120;
 /// A note's header: uid u16, items acknowledged u8, items u8, bytes of its items u16.
 const HEAD: usize = 6;
+
+/// A note's flags: pinned (first in the list), a checklist (its lines `[ ] `/`[x] `), a template (not a note: the
+/// Templates button's, never synced); its colour (COLOURS) in bits 3–5.
+pub const PIN: u8 = 1;
+pub const LIST: u8 = 2;
+pub const TEMPLATE: u8 = 4;
+pub const COLOUR_SHIFT: u8 = 3;
+/// A checklist line's start: to do, done.
+pub const TODO: &[u8] = b"[ ] ";
+pub const DONE: &[u8] = b"[x] ";
 
 pub struct Own {
     b: [u8; CAP],
@@ -32,6 +46,11 @@ pub struct Own {
     /// a `U` under way: the note being replaced
     taking: Option<u16>,
     pub dirty: bool,
+    /// each note's flags (PIN, LIST, TEMPLATE, colour), by uid; none: 0
+    flags: [(u16, u8); MAX_NOTES],
+    n_flags: usize,
+    /// Notes' settings, the watch's (ui.rs: PREF_*)
+    pub prefs: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +64,7 @@ struct At {
 
 impl Own {
     pub const fn new() -> Self {
-        Own { b: [0; CAP], n: 0, gone: [0; GONE_MAX], n_gone: 0, next_uid: 1, taking: None, dirty: false }
+        Own { b: [0; CAP], n: 0, gone: [0; GONE_MAX], n_gone: 0, next_uid: 1, taking: None, dirty: false, flags: [(0, 0); MAX_NOTES], n_flags: 0, prefs: 0 }
     }
 
     fn at(&self, o: usize) -> At {
@@ -81,19 +100,28 @@ impl Own {
 
     /// No notes, nothing deleted for the phone to hear of: nothing to keep.
     pub fn empty(&self) -> bool {
-        self.n == 0 && self.n_gone == 0
+        self.n == 0 && self.n_gone == 0 && self.prefs == 0
     }
 
     pub fn bytes(&self) -> usize {
         self.n
     }
 
-    /// The notes' uids, newest first.
+    /// The notes' uids, newest first (not the templates).
     pub fn uids(&self) -> ([u16; MAX_NOTES], usize) {
+        self.kept(false)
+    }
+
+    /// The templates' uids, newest first.
+    pub fn templates(&self) -> ([u16; MAX_NOTES], usize) {
+        self.kept(true)
+    }
+
+    fn kept(&self, templates: bool) -> ([u16; MAX_NOTES], usize) {
         let mut v = [0; MAX_NOTES];
         let mut k = 0;
         for a in self.each() {
-            if k < MAX_NOTES {
+            if k < MAX_NOTES && (self.flags(a.uid) & TEMPLATE != 0) == templates {
                 v[k] = a.uid;
                 k += 1;
             }
@@ -118,6 +146,73 @@ impl Own {
 
     pub fn items(&self, uid: u16) -> usize {
         self.find(uid).map_or(0, |a| a.items)
+    }
+
+    /// Note uid's flags (PIN, LIST, TEMPLATE, its colour).
+    pub fn flags(&self, uid: u16) -> u8 {
+        self.flags[..self.n_flags].iter().find(|f| f.0 == uid).map_or(0, |f| f.1)
+    }
+
+    pub fn set_flags(&mut self, uid: u16, f: u8) {
+        self.dirty = true;
+        if let Some(i) = self.flags[..self.n_flags].iter().position(|g| g.0 == uid) {
+            if f == 0 {
+                self.flags.copy_within(i + 1..self.n_flags, i);
+                self.n_flags -= 1;
+            } else {
+                self.flags[i].1 = f;
+            }
+        } else if f != 0 && self.n_flags < MAX_NOTES {
+            self.flags[self.n_flags] = (uid, f);
+            self.n_flags += 1;
+        }
+    }
+
+    /// Item k of note uid replaced in place (false: none, no room); the phone gets it again. The title (k 0): every
+    /// item again (the phone takes item 0 as the new title, the lines in their places).
+    pub fn set_item(&mut self, uid: u16, k: usize, text: &[u8]) -> bool {
+        let t = cut(text);
+        let Some(mut a) = self.find(uid) else { return false };
+        if k >= a.items {
+            return false;
+        }
+        let mut at = a.o + HEAD;
+        for _ in 0..k {
+            at += 1 + usize::from(self.b[at]);
+        }
+        let old = usize::from(self.b[at]);
+        if self.n - old + t.len() > CAP {
+            return false;
+        }
+        let (end, new_end) = (at + 1 + old, at + 1 + t.len());
+        self.b.copy_within(end..self.n, new_end);
+        self.b[at] = t.len() as u8;
+        self.b[at + 1..new_end].copy_from_slice(t);
+        self.n = self.n - old + t.len();
+        a.size = a.size - old + t.len();
+        a.sent = if k == 0 { 0 } else { a.sent.min(k) };
+        self.put(a);
+        self.dirty = true;
+        true
+    }
+
+    /// A copy of note uid as a new note (a template's, or a note kept as a template): its uid, None (no room).
+    pub fn copy(&mut self, uid: u16, flags: u8) -> Option<u16> {
+        let mut b = [0u8; ITEM_MAX];
+        let n = self.items(uid);
+        let t = self.item(uid, 0)?;
+        b[..t.len()].copy_from_slice(t);
+        let new = self.create(&b[..t.len()])?;
+        for k in 1..n {
+            let t = self.item(uid, k).unwrap_or(&[]);
+            let l = t.len();
+            b[..l].copy_from_slice(t);
+            if self.append(new, &b[..l]).is_none() {
+                break;
+            }
+        }
+        self.set_flags(new, flags);
+        Some(new)
     }
 
     /// Whether the phone has all of it.
@@ -148,23 +243,7 @@ impl Own {
     /// Note `uid`'s title replaced (false: no note, no room). The phone gets all its items again: it takes item 0 as
     /// the new title and keeps the lines it has once.
     pub fn set_title(&mut self, uid: u16, title: &[u8]) -> bool {
-        let t = cut(title);
-        let Some(mut a) = self.find(uid) else { return false };
-        let at = a.o + HEAD;
-        let old = usize::from(self.b[at]);
-        if self.n - old + t.len() > CAP {
-            return false;
-        }
-        let (end, new_end) = (at + 1 + old, at + 1 + t.len());
-        self.b.copy_within(end..self.n, new_end);
-        self.b[at] = t.len() as u8;
-        self.b[at + 1..new_end].copy_from_slice(t);
-        self.n = self.n - old + t.len();
-        a.size = a.size - old + t.len();
-        a.sent = 0;
-        self.put(a);
-        self.dirty = true;
-        true
+        self.set_item(uid, 0, title)
     }
 
     /// One more line: its item number, or None (no note, no room).
@@ -197,6 +276,7 @@ impl Own {
     pub fn delete(&mut self, uid: u16) {
         let Some(a) = self.find(uid) else { return };
         self.remove(a);
+        self.set_flags(uid, 0);
         if a.sent > 0 && self.n_gone < GONE_MAX {
             self.gone[self.n_gone] = uid;
             self.n_gone += 1;
@@ -207,8 +287,9 @@ impl Own {
     pub fn clean(&mut self) -> usize {
         let mut k = 0;
         loop {
-            let Some(a) = self.each().find(|a| a.sent >= a.items) else { break };
+            let Some(a) = self.each().find(|a| a.sent >= a.items && self.flags(a.uid) & TEMPLATE == 0) else { break };
             self.remove(a);
+            self.set_flags(a.uid, 0);
             k += 1;
         }
         k
@@ -222,7 +303,7 @@ impl Own {
             send(&[b'z', u0, u1]);
         }
         let mut m = [0u8; 4 + ITEM_MAX];
-        for a in self.each() {
+        for a in self.each().filter(|a| self.flags(a.uid) & TEMPLATE == 0) {
             let [u0, u1] = a.uid.to_le_bytes();
             for k in a.sent..a.items {
                 let t = self.item(a.uid, k).unwrap_or(&[]);
@@ -327,6 +408,13 @@ impl Own {
         }
         put(&(self.n as u16).to_le_bytes());
         put(&self.b[..self.n]);
+        // the watch's own: `F n (uid flags)… prefs`
+        put(&[b'F', self.n_flags as u8]);
+        for &(u, f) in &self.flags[..self.n_flags] {
+            put(&u.to_le_bytes());
+            put(&[f]);
+        }
+        put(&[self.prefs]);
         self.dirty = false;
         k
     }
@@ -358,6 +446,20 @@ impl Own {
             o += HEAD + a.size;
         }
         self.n = self.n.min(o);
+        // the flags and settings after them (none in a blob from before them)
+        let mut t = at + 2 + n;
+        if d.get(t) == Some(&b'F') {
+            let k = usize::from(*d.get(t + 1).unwrap_or(&0)).min(MAX_NOTES);
+            t += 2;
+            self.n_flags = 0;
+            for _ in 0..k {
+                let Some(f) = d.get(t..t + 3) else { break };
+                self.flags[self.n_flags] = (u16::from_le_bytes([f[0], f[1]]), f[2]);
+                self.n_flags += 1;
+                t += 3;
+            }
+            self.prefs = *d.get(t).unwrap_or(&0);
+        }
         true
     }
 }
@@ -499,5 +601,55 @@ mod tests {
         let u = o.uids().0[0];
         while o.append(u, &[b'a'; 120]).is_some() {}
         assert!(o.bytes() <= CAP);
+    }
+
+    #[test]
+    fn a_line_ticked_goes_again_in_its_place() {
+        let mut o = Box::new(Own::new());
+        let u = o.create(b"Shop").unwrap();
+        o.append(u, b"[ ] milk").unwrap();
+        o.append(u, b"[ ] eggs").unwrap();
+        for k in 0..3 {
+            o.message(&[b'a', 1, 0, k]);
+        }
+        assert!(o.synced(u));
+        assert!(o.set_item(u, 1, b"[x] milk"));
+        assert_eq!(o.item(u, 1).unwrap(), b"[x] milk");
+        assert_eq!(o.item(u, 2).unwrap(), b"[ ] eggs");
+        // from item 1 again (the phone puts each in its place)
+        let a = asks(&o);
+        assert_eq!(a[0], [&[b'w', 1, 0, 1][..], b"[x] milk"].concat());
+        assert_eq!(a.len(), 3);
+        assert!(!o.set_item(u, 3, b"x"));
+    }
+
+    #[test]
+    fn templates_stay_on_the_watch() {
+        let mut o = Box::new(Own::new());
+        let n = o.create(b"Trip").unwrap();
+        o.append(n, b"[ ] passport").unwrap();
+        o.set_flags(n, PIN | LIST | (3 << COLOUR_SHIFT));
+        let t = o.copy(n, TEMPLATE | LIST).unwrap();
+        assert_eq!(o.item(t, 1).unwrap(), b"[ ] passport");
+        assert_eq!(o.uids().1, 1);
+        assert_eq!(o.templates(), ({ let mut v = [0; MAX_NOTES]; v[0] = t; v }, 1));
+        // not sent, not in the phone's `j`, not cleaned up
+        assert!(asks(&o).iter().all(|m| m[1..3] != t.to_le_bytes() && (m[0] != b'j' || m.len() == 3)));
+        for k in 0..2 {
+            o.message(&[b'a', n as u8, 0, k]);
+        }
+        assert_eq!(o.clean(), 1);
+        assert_eq!(o.templates().1, 1);
+        // flags and settings kept in the blob
+        o.prefs = 5;
+        let u = o.copy(t, LIST).unwrap();
+        o.set_flags(u, LIST | PIN);
+        let mut buf = std::vec![0u8; 4096];
+        let k = o.save(&mut buf);
+        let mut p = Box::new(Own::new());
+        assert!(p.load(&buf[..k]));
+        assert_eq!((p.flags(t), p.flags(u), p.prefs), (TEMPLATE | LIST, LIST | PIN, 5));
+        p.delete(u);
+        assert_eq!(p.flags(u), 0);
     }
 }

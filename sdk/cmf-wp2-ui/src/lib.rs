@@ -3,6 +3,7 @@
 //! watch ([`cmf_wp2_app::Api`]), in host tests ([`Fb`]) and in the simulator. Fixed point only: the target has no FPU.
 
 pub mod ask;
+pub mod awake;
 pub mod color;
 pub mod dial;
 pub mod dictate;

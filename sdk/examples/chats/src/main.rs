@@ -19,6 +19,8 @@ pub const VOICE: bool = true;
 /// A list row held: delete it (after a confirm)
 pub const DELETE: bool = false;
 pub const TABS: &[&str] = &[];
+/// A pill beside the + button that cycles the list's filter (`f k` to the phone), the first by default.
+pub const FILTERS: &[&str] = &["All", "Chats", "Groups"];
 pub const QUICK_TITLE: &str = "Reply";
 /// The name at the top, beside the app's icon.
 pub const NAME: &str = "WhatsApp";

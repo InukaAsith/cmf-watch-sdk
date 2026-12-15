@@ -11,6 +11,7 @@ use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, MESSAGE, MSG_MAX, PAUSE
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::draw::{arc, disc, rrect};
 use cmf_wp2_ui::font::{self, fitted};
+use cmf_wp2_ui::awake::Awake;
 use cmf_wp2_ui::motion::Fling;
 use cmf_wp2_ui::geom::chord;
 use cmf_wp2_ui::haptic::{self, Motor};
@@ -198,6 +199,8 @@ struct Ui {
     /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
     fling: Fling,
     caught: bool,
+    /// the screen kept on while the gallery or a picture is coming from the phone
+    awake: Awake,
     motor: Motor,
 }
 
@@ -894,6 +897,7 @@ fn main(api: &'static Api) -> i32 {
         dragged: None,
         fling: Fling::new(),
         caught: false,
+        awake: Awake::new(),
         motor: Motor::new(api),
     };
     // the button is ours: back from a picture; from the gallery it leaves the app
@@ -915,6 +919,8 @@ fn main(api: &'static Api) -> i32 {
             Some(e) => Some(e),
             None => {
                 ui.fling_step();
+                let busy = !ui.loaded || ui.inc.on || ui.ask_at.is_some();
+                ui.awake.loading(api, busy, api.now());
                 let w = [ui.fling.wait(), ui.motor.wait(), ui.ask_wait(), ask.wait(api.now())].into_iter().flatten().min().unwrap_or(u32::MAX);
                 api.event(w)
             }

@@ -236,18 +236,34 @@ def tiles_round(lat0, lon0, centre, r):
 
 # --- the blob
 
+def pois(labels, cell=400, per_cell=2):
+    """The places of interest a scene keeps: the best `per_cell` (rank, then name and place) of each `cell` m square of
+    the frame, the same whatever the scene's centre (neighbouring scenes agree); each once. Best first."""
+    key = lambda f: (f[4], f[3], f[2][0], f[2][1])
+    seen, cells = set(), {}
+    for f in labels:
+        (x, y), name = f[2], f[3]
+        k = (name, round(x / 20), round(y / 20))
+        if k in seen:
+            continue
+        seen.add(k)
+        cells.setdefault((math.floor(x / cell), math.floor(y / cell)), []).append(f)
+    return sorted((f for fs in cells.values() for f in sorted(fs, key=key)[:per_cell]), key=key)
+
+
 def build(feats, cap=CAP - 512, report=False):
     """Records in order of importance, as many as fit in `cap`: places' names, water, main roads, parks, streets,
     names, places of interest (by rank), waterways, paths, railways."""
     tiers = [
         [f for f in feats if f[0] == "label" and f[1] in (PLACE, WATER_NAME)],
+        # the places of interest next (CMFX AtlasScene.pois): never what a full scene loses
+        pois([f for f in feats if f[0] == "label" and (f[1] == POI or FOOD <= f[1] < SEARCHED)]),
         [f for f in feats if f[0] == "area" and f[1] == WATER],
         [f for f in feats if f[0] == "line" and f[1] <= TERTIARY],
         [f for f in feats if f[0] == "area" and f[1] == PARK],
         [f for f in feats if f[0] == "line" and f[1] == MINOR],
         [f for f in feats if f[0] == "carrier" and f[1] <= TERTIARY],
         [f for f in feats if f[0] == "label" and f[1] == SEARCHED],
-        sorted([f for f in feats if f[0] == "label" and (f[1] == POI or FOOD <= f[1] < SEARCHED)], key=lambda f: f[4])[:48],
         [f for f in feats if f[0] == "carrier" and f[1] == MINOR],
         [f for f in feats if f[0] == "line" and f[1] == WATERWAY],
         [f for f in feats if f[0] == "line" and f[1] == PATH],

@@ -20,6 +20,7 @@
 //!
 //! The button goes back a screen; on Home it closes Maps. The phone sends the map as data the watch draws (proto.rs).
 
+use cmf_wp2_ui::awake::{self, Awake};
 use cmf_wp2_ui::dictate::{Dictate, Out as DictOut};
 use crate::proto::{CATEGORIES, Got, MODES, Model, PICKED, Place, Way};
 use crate::canvas::{self, Canvas};
@@ -404,6 +405,8 @@ struct Ui {
     pic_tries: u8,
     /// waiting for the phone: what the screen says meanwhile
     busy: Option<&'static str>,
+    /// the screen kept on: navigating (awake::OWN), or a map or an answer still coming (awake::LOADING)
+    awake: Awake,
     nav_map: bool,
     nav_zoom: usize,
     /// the navigation map dragged away from where we are: its middle (frame metres); None: it follows us
@@ -1774,7 +1777,7 @@ impl Ui {
     fn end_nav(&mut self, to: Screen) {
         self.send(b"X");
         self.motor.off();
-        self.api.keep_screen_on(false);
+        self.awake.set(self.api, awake::OWN, false);
         let n = nav();
         (n.active, n.arrived) = (false, false);
         self.confirm = false;
@@ -2372,7 +2375,7 @@ impl Ui {
                 (self.nav_map, self.nav_at) = (false, None);
                 self.confirm = false;
                 self.send(b"S");
-                self.api.keep_screen_on(true);
+                self.awake.set(self.api, awake::OWN, true);
                 self.go(Screen::Nav);
             }
             9 => {
@@ -2669,7 +2672,7 @@ impl Ui {
                         }
                         Effect::Arrived => {
                             self.motor.play(view::THERE);
-                            self.api.keep_screen_on(false);
+                            self.awake.set(self.api, awake::OWN, false);
                             redraw = true;
                         }
                         Effect::Pos => {
@@ -2724,6 +2727,7 @@ fn main(api: &'static Api) -> i32 {
         pic_at: api.now(),
         pic_tries: 0,
         busy: None,
+        awake: Awake::new(),
         nav_map: false,
         nav_zoom: 2,
         nav_at: None,
@@ -2793,6 +2797,10 @@ fn main(api: &'static Api) -> i32 {
             ui.draw();
         }
         ui.timers();
+        // a map or an answer still coming: the screen stays on till it is here
+        let sc = scene();
+        let loading = ui.busy.is_some() || (sc.want != 0 && (sc.id != sc.want || !sc.done));
+        ui.awake.loading(api, loading, api.now());
         let Some(e) = e else { continue };
         match e.kind {
             BUTTON => {

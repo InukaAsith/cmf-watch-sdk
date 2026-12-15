@@ -92,14 +92,19 @@ impl Player {
 pub struct Motor {
     api: &'static Api,
     pub player: Player,
+    /// no buzzing (an app's "Haptics: Off")
+    pub mute: bool,
 }
 
 impl Motor {
     pub fn new(api: &'static Api) -> Self {
-        Motor { api, player: Player::default() }
+        Motor { api, player: Player::default(), mute: false }
     }
 
     pub fn play(&mut self, p: Pattern) {
+        if self.mute {
+            return;
+        }
         self.player.start(p, self.api.now());
         self.update();
     }

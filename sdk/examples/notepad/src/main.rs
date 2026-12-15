@@ -19,7 +19,9 @@ pub const VOICE: bool = false;
 /// Tabs under the title that filter the list (`f tab` to the phone).
 /// A list row held: delete it (after a confirm)
 pub const DELETE: bool = true;
-pub const TABS: &[&str] = &["Notes", "To-do", "Reminders"];
+pub const TABS: &[&str] = &["Notes", "To-do", "Reminders", "Settings"];
+/// A pill beside the + button that cycles the list's filter (`f k` to the phone), the first by default.
+pub const FILTERS: &[&str] = &[];
 pub const QUICK_TITLE: &str = "Actions";
 /// The name at the top, beside the app's icon.
 pub const NAME: &str = "Notes";

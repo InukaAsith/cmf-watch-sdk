@@ -311,8 +311,9 @@ fn text_along(s: &mut Dyn, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
 // was; one under a button keeps its spot unseen (the labels it covers stay hidden, not shuffled in and out).
 
 const MAX_BOXES: usize = 320;
-/// How far past the panel's edge labels are placed.
-const MARGIN: i32 = 140;
+/// How far past the panel's edge labels are placed: a label's place is decided with its neighbours even while it is
+/// off the panel, so one brought in from the edge keeps what it was.
+const MARGIN: i32 = 200;
 /// Streets named this frame: a name again only this far (panel px, across) from where it already is, and along a
 /// street about every REPEAT.
 const MAX_PLACED: usize = 64;
@@ -587,7 +588,7 @@ fn draw_dyn(s: &mut Dyn, sc: &Scene, v: &View, route: &[(i16, i16)], keep: &[(i3
     }
     if !unsafe { OVER } {
         begin();
-        labels_dyn(s, sc, v, keep);
+        labels_dyn(s, sc, v, keep, PLACES | STREETS);
     }
 }
 
@@ -646,16 +647,32 @@ fn street_name(s: &mut Dyn, v: &View, keep: &[Box4], t: &str, s0: (i32, i32), e:
     }
 }
 
-/// The map's labels over what `draw` drew: area and water names, street names along their streets, places of
-/// interest. Offline Maps calls it for each cell after all are drawn (`begin` first); `draw` does for the others.
+/// The labels' phases: area and water names and places of interest, then street names. Offline Maps places the
+/// first of every cell before the second of any (`labels` per cell and phase), so a street name of one cell never
+/// takes the spot of a place in the next: which cells come first changes as the map moves, the places must not.
+pub const PLACES: u8 = 1;
+pub const STREETS: u8 = 2;
+
+/// The map's labels over what `draw` drew, the `phases` asked: area and water names, places of interest, street
+/// names along their streets. Offline Maps calls it for each cell after all are drawn (`begin` first); `draw` does for
+/// the others, both phases at once.
 #[allow(dead_code)]
-pub fn labels(s: &mut impl Surface, sc: &Scene, v: &View, keep: &[Box4]) {
+pub fn labels(s: &mut impl Surface, sc: &Scene, v: &View, keep: &[Box4], phases: u8) {
     let mut d: &mut dyn Surface = s;
-    labels_dyn(&mut d, sc, v, keep)
+    labels_dyn(&mut d, sc, v, keep, phases)
 }
 
-fn labels_dyn(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
-    *pins().1 = 0;
+fn labels_dyn(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4], phases: u8) {
+    if phases & PLACES != 0 {
+        *pins().1 = 0;
+        place_labels(s, sc, v, keep);
+    }
+    if phases & STREETS != 0 {
+        street_labels(s, sc, v, keep);
+    }
+}
+
+fn place_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
     // places (suburbs) when zoomed out, water names
     for r in sc.recs() {
         if let Rec::Label {
@@ -713,6 +730,9 @@ fn labels_dyn(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
             }
         }
     }
+}
+
+fn street_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
     // street names along their streets (the name lines, as the zoom shows their street), main roads' first: each
     // straight run of a street (within ~16° of its first piece) carries its name
     for class in scene::MOTORWAY..=scene::PATH {
