@@ -22,8 +22,9 @@ use cmf_wp2_app::Api;
 
 const BLOCK: usize = 240;
 const MSG: usize = 4 + adpcm::BLOCK_HEADER + BLOCK / 2;
-/// blocks waiting for the outbox: 0.36 s (the phone collects them about every 40 ms)
-const QUEUE: usize = 12;
+/// blocks waiting for the outbox: ~1 s (the phone collects them about every 40 ms; a Bluetooth stall that long
+/// drops nothing, where a full queue would cut 30 ms out of a recording)
+const QUEUE: usize = 32;
 const LISTEN_MAX_MS: u32 = 30_000;
 /// A recording: 30 minutes at most.
 const RECORD_MAX_MS: u32 = 30 * 60_000;

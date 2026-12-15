@@ -377,13 +377,18 @@ pub fn rim_text(s: &mut impl Surface, t: &str, c: u16) {
 }
 
 // --- labels placed as the map is, not as the panel is: each where its place on the map puts it, the same frame
-// after frame. Those just past the panel's edge are placed too (not drawn), so one coming in finds its spot as it
-// was; one under a button keeps its spot unseen (the labels it covers stay hidden, not shuffled in and out).
+// after frame. Every label of a square of the map fixed to the map (GRID cells of CELL px round ANCHOR, which moves
+// only in steps of SNAP px) is placed, on or off the panel, in the same order: wherever a drag leaves the view, the
+// same labels win the same spots, nothing pops in or out. One under a button keeps its spot unseen.
 
-const MAX_BOXES: usize = 320;
-/// How far past the panel's edge labels are placed: a label's place is decided with its neighbours even while it is
-/// off the panel, so one brought in from the edge keeps what it was.
-const MARGIN: i32 = 200;
+/// The cells labels take: GRID × GRID of CELL px (a bit each, in the memory the boxes list had).
+const GRID: i32 = 143;
+const CELL: i32 = 16;
+const HALF: i32 = GRID * CELL / 2;
+const GRID_BYTES: usize = 2560;
+const _: () = assert!((GRID * GRID) as usize <= GRID_BYTES * 8);
+/// The square's middle moves in steps this big (px): within one step the labels are placed the same.
+const SNAP: i32 = 512;
 /// Streets named this frame: a name again only this far (panel px, across) from where it already is, and along a
 /// street about every REPEAT.
 const MAX_PLACED: usize = 64;
@@ -397,33 +402,75 @@ type Box4 = (i32, i32, i32, i32);
 pub struct Buffers {
     ring: [(i16, i16); MAX_RING],
     bits: [u8; TW / 8 * TH],
-    boxes: [(i16, i16, i16, i16); MAX_BOXES],
+    grid: [u8; GRID_BYTES],
     placed: [(u16, i16, i16); MAX_PLACED],
     pins: [((i16, i16), (i32, i32)); MAX_PINS],
 }
 
-/// Boxes taken and streets named this frame.
-static mut N_BOXES: usize = 0;
+/// Streets named this frame.
 static mut N_PLACED: usize = 0;
+/// This frame's square: its view (a frame point → px from the square's middle) and where that middle is drawn.
+static mut SQUARE: Option<(View, (i32, i32))> = None;
 
 fn hit(a: Box4, b: Box4) -> bool {
     a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
-fn near_panel(p: (i32, i32)) -> bool {
-    on_panel(p, MARGIN)
+/// The square for view `v` (once a frame): its middle a frame point on a SNAP grid of the map.
+#[inline(never)]
+fn square(v: &View) -> (View, (i32, i32)) {
+    unsafe {
+        if let Some(q) = SQUARE {
+            return q;
+        }
+        let step = (SNAP * 256 / v.k.max(1)).max(1);
+        let snap = |a: i32| a.div_euclid(step) * step + step / 2;
+        let mid = (snap(v.at.0), snap(v.at.1));
+        let q = (View { at: mid, screen: (0, 0), ..*v }, v.px(mid));
+        SQUARE = Some(q);
+        q
+    }
 }
 
-/// Takes all of `bs` if none overlaps a box taken before (they may overlap each other).
+/// Where a label's point is drawn: from the square's view, so its spot (and its cells) are the same whatever the
+/// panel's view is.
+#[inline(never)]
+fn lpx(v: &View, p: (i32, i32)) -> (i32, i32) {
+    let (sq, d) = square(v);
+    let a = sq.px(p);
+    (a.0 + d.0, a.1 + d.1)
+}
+
+/// In the square (a point drawn at `p`): placed, on the panel or not.
+#[inline(never)]
+fn near_panel(p: (i32, i32)) -> bool {
+    let d = unsafe { SQUARE.map_or((0, 0), |q| q.1) };
+    (p.0 - d.0).abs() < HALF && (p.1 - d.1).abs() < HALF
+}
+
+/// Takes all of `bs` if none overlaps a box taken before (they may overlap each other): the cells they cover, clipped
+/// to the square.
+#[inline(never)]
 fn take(bs: &[Box4]) -> bool {
-    let (b, n) = unsafe { (&mut crate::ram::ram().draw.boxes, &mut *core::ptr::addr_of_mut!(N_BOXES)) };
-    let wide = |y: (i16, i16, i16, i16)| (i32::from(y.0), i32::from(y.1), i32::from(y.2), i32::from(y.3));
-    if *n + bs.len() > MAX_BOXES || bs.iter().any(|&x| b[..*n].iter().any(|&y| hit(x, wide(y)))) {
-        return false;
-    }
-    for &x in bs {
-        b[*n] = (x.0 as i16, x.1 as i16, x.2 as i16, x.3 as i16);
-        *n += 1;
+    let d = unsafe { SQUARE.map_or((0, 0), |q| q.1) };
+    let g = &mut crate::ram::ram().draw.grid;
+    for set in [false, true] {
+        for &b in bs {
+            let c = |a: i32, o: i32| ((a - o + HALF) / CELL).clamp(0, GRID);
+            for y in c(b.1, d.1)..c(b.3 - 1, d.1) + 1 {
+                for x in c(b.0, d.0)..c(b.2 - 1, d.0) + 1 {
+                    let i = (y * GRID + x) as usize;
+                    if x == GRID || y == GRID {
+                        continue;
+                    }
+                    if set {
+                        g[i / 8] |= 1 << (i % 8);
+                    } else if g[i / 8] & 1 << (i % 8) != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
     }
     true
 }
@@ -438,9 +485,10 @@ fn seen(keep: &[Box4], bs: &[Box4]) -> bool {
 /// A new frame's labels: nothing placed yet (Offline Maps places its cells' labels together, `labels` each).
 pub fn begin() {
     unsafe {
-        N_BOXES = 0;
         N_PLACED = 0;
+        SQUARE = None;
     }
+    crate::ram::ram().draw.grid = [0; GRID_BYTES];
 }
 
 fn hash(t: &str) -> u16 {
@@ -678,7 +726,7 @@ fn street_name(s: &mut Dyn, v: &View, keep: &[Box4], t: &str, s0: (i32, i32), e:
     let h = hash(t);
     for i in 0..n {
         let c = (s0.0 + dx * (2 * i + 1) / (2 * n), s0.1 + dy * (2 * i + 1) / (2 * n));
-        let p = v.px(c);
+        let p = lpx(v, c);
         let (placed, np) = unsafe { (&mut crate::ram::ram().draw.placed, &mut *core::ptr::addr_of_mut!(N_PLACED)) };
         if !near_panel(p)
             || placed[..*np]
@@ -688,7 +736,7 @@ fn street_name(s: &mut Dyn, v: &View, keep: &[Box4], t: &str, s0: (i32, i32), e:
             continue;
         }
         // the run's way on the panel
-        let q = v.px((c.0 + dx * 1024 / m, c.1 + dy * 1024 / m));
+        let q = lpx(v, (c.0 + dx * 1024 / m, c.1 + dy * 1024 / m));
         let ang = angle(q.0 - p.0, q.1 - p.1);
         let (co, si) = (cos(ang), sin(ang));
         let slack = (len / n - w) / 2 - 4;
@@ -752,7 +800,7 @@ fn place_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
             if scene::poi_kind(class).is_some() || (class == scene::PLACE && v.k > 128) {
                 continue;
             }
-            let p = v.px((x, y));
+            let p = lpx(v, (x, y));
             let w = font::width(text);
             let b = [(p.0 - w / 2 - 4, p.1 - 4, p.0 + w / 2 + 4, p.1 + 26)];
             if near_panel(p) && take(&b) && seen(keep, &b) {
@@ -793,7 +841,7 @@ fn place_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
                 }
                 let (k, bit) = (i / 64 % named.len(), 1u64 << (i % 64));
                 i += 1;
-                let p = v.px((x, y));
+                let p = lpx(v, (x, y));
                 if !near_panel(p) {
                     continue;
                 }

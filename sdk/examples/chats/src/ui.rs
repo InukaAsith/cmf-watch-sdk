@@ -46,12 +46,7 @@ const OWN_ID: u8 = 0xC0;
 const CLEAN_ID: u8 = 0xBF;
 /// Notes' + New note, the phone's id for it too.
 const NEW_NOTE: u8 = 1;
-/// Notes, the watch's rows: its templates (TPL_ID + their place), + New list, Templates, the filter row, the
-/// Settings tab's rows (SET_ID + k).
-const TPL_ID: u8 = 0xD0;
-const NEW_LIST: u8 = 0xE0;
-const TEMPLATES: u8 = 0xE1;
-const FILTER_ROW: u8 = 0xE2;
+/// Notes, the Settings tab's rows (SET_ID + k).
 const SET_ID: u8 = 0xE8;
 /// Notes' Settings tab (after Notes, To-do, Reminders; the watch's, not the phone's).
 const SETTINGS_TAB: u8 = 3;
@@ -64,7 +59,6 @@ const PREF_SORT: u8 = 3;
 const PREF_NO_PREVIEW: u8 = 4;
 const PREF_NO_CONFIRM: u8 = 8;
 const PREF_QUIET: u8 = 16;
-const PREF_SEEDED: u8 = 32;
 /// A note's colours (own.rs: bits 3–5 of its flags): Amber, Coral, Mint, Sky, Lavender, Slate.
 const COLOURS: [Rgb; 6] = [
     Rgb(0xF5, 0xC5, 0x18),
@@ -75,12 +69,31 @@ const COLOURS: [Rgb; 6] = [
     Rgb(0x8A, 0x9B, 0xA8),
 ];
 const COLOUR_NAMES: [&str; 6] = ["Amber", "Coral", "Mint", "Sky", "Lavender", "Slate"];
-/// The Templates button's first ones (Settings: Reset puts them back): title, flags, lines.
-const DEFAULT_TEMPLATES: [(&str, u8, &[&str]); 3] = [
-    ("Shopping", own::LIST, &["[ ] Milk", "[ ] Bread", "[ ] Eggs"]),
-    ("To-do", own::LIST, &["[ ] ", "[ ] "]),
-    ("Remember", 0, &["Don't forget:"]),
-];
+/// Notes' Settings: one row as a settings page has it. On/Off settings get a switch; the others their value under
+/// the name (grey) and a chevron; a thin rule under each.
+fn setting_row(s: &mut impl Surface, c: &Chat, x0: i32, x1: i32, y: i32) {
+    let mid = y + CARD_H / 2;
+    let value = c.preview.as_str();
+    let toggle = matches!(value, "On" | "Off");
+    let (name, _) = clip(c.name.as_str(), x1 - x0 - if toggle { 90 } else { 40 });
+    if toggle {
+        font::draw(s, x0 + 8, mid - font::HEIGHT / 2, name, W);
+        // the switch: the accent when on, its knob to that side
+        let on = value == "On";
+        let (sw, sh) = (56, 32);
+        let (sx, sy) = (x1 - sw - 8, mid - sh / 2);
+        rrect(s, sx, sy, sw, sh, sh / 2, if on { ACCENT } else { KEYC }, BLACK);
+        disc(s, if on { sx + sw - sh / 2 } else { sx + sh / 2 }, mid, sh / 2 - 4, Rgb(0xFF, 0xFF, 0xFF), if on { ACCENT } else { KEYC });
+    } else {
+        font::draw(s, x0 + 8, mid - font::HEIGHT - 1, name, W);
+        let (v, _) = clip(value, x1 - x0 - 40);
+        font::draw(s, x0 + 8, mid + 2, v, GREY);
+        // ›
+        cmf_wp2_ui::draw::line(s, x1 - 22, mid - 8, x1 - 14, mid, 3, Rgb(0x80, 0x80, 0x80), BLACK);
+        cmf_wp2_ui::draw::line(s, x1 - 14, mid, x1 - 22, mid + 8, 3, Rgb(0x80, 0x80, 0x80), BLACK);
+    }
+    Surface::rect(s, x0 + 8, y + CARD_H + (PITCH - CARD_H) / 2, x1 - x0 - 16, 1, DIM);
+}
 
 /// The parts one after another in `out`: their length (what doesn't fit is left out).
 fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
@@ -470,7 +483,6 @@ struct Ui {
     filter: u8,
     /// Notes: the templates are the list (the Templates button), a note's actions are shown (held), the flags of
     /// the note being made (a list)
-    tpl: bool,
     acting: Option<u16>,
     making: u8,
     own_synced: bool,
@@ -553,7 +565,6 @@ fn main(api: &'static Api) -> i32 {
         tab: 0,
         own_open: None,
         filter: 0,
-        tpl: false,
         acting: None,
         making: 0,
         ask: 0,
@@ -576,6 +587,20 @@ fn main(api: &'static Api) -> i32 {
         let n = api.load(buf);
         if n > 0 {
             own().load(&buf[..n as usize]);
+        }
+        // templates are gone from Notes: the ones made before leave the watch's store
+        let mut cleared = false;
+        loop {
+            let (t, k) = own().templates();
+            if k == 0 {
+                break;
+            }
+            own().delete(t[0]);
+            cleared = true;
+        }
+        if cleared {
+            own().dirty = true;
+            ui.own_changed();
         }
         ui.motor.mute = own().prefs & PREF_QUIET != 0;
         ui.merge();
@@ -731,10 +756,6 @@ fn main(api: &'static Api) -> i32 {
                 match ui.screen {
                     Screen::List if crate::DELETE && ui.doomed.take().is_some() => ui.draw(),
                     Screen::List if crate::PLAIN && ui.acting.take().is_some() => ui.draw(),
-                    Screen::List if crate::PLAIN && core::mem::take(&mut ui.tpl) => {
-                        ui.merge();
-                        ui.draw()
-                    }
                     Screen::List if !model().picker.as_str().is_empty() => {
                         // out of the picker: the usual list
                         ui.ask_list();
@@ -840,10 +861,10 @@ fn main(api: &'static Api) -> i32 {
                     };
                     if let Some(id) = row {
                         ui.motor.play(haptic::TICK);
-                        match ui.own_uid(id).filter(|_| crate::PLAIN && !ui.tpl) {
+                        match ui.own_uid(id).filter(|_| crate::PLAIN) {
                             // the watch's note: its actions
                             Some(uid) => ui.acting = Some(uid),
-                            None if crate::PLAIN && id >= NEW_LIST => {}
+                            None if crate::PLAIN && id >= SET_ID => {}
                             None => ui.doomed = Some(id),
                         }
                         ui.draw();
@@ -1014,16 +1035,6 @@ impl Ui {
             c.preview.set(preview);
             put(c, n);
         };
-        if self.tpl {
-            // the Templates button: each a new note like it
-            let (uids, k) = o.templates();
-            for (i, &uid) in uids[..k].iter().enumerate() {
-                let l = o.item(uid, 1).unwrap_or(b"");
-                row(TPL_ID + i as u8, o.item(uid, 0).unwrap_or(b""), l.strip_prefix(own::TODO).unwrap_or(l), &mut n);
-            }
-            m.n_chats = n;
-            return;
-        }
         if self.tab == SETTINGS_TAB {
             let pr = o.prefs;
             let on = |bit: u8| -> &[u8] { if pr & bit != 0 { b"Off" } else { b"On" } };
@@ -1032,9 +1043,7 @@ impl Ui {
             row(SET_ID + 2, b"Ask before deleting", on(PREF_NO_CONFIRM), &mut n);
             row(SET_ID + 3, b"Haptics", on(PREF_QUIET), &mut n);
             let mut t = [0u8; 40];
-            let k = join(&mut t, &[cmf_wp2_ui::text::int(o.templates().1 as i32, &mut [0; 11]).as_bytes(), b" saved \xC2\xB7 Reset"]);
-            row(SET_ID + 4, b"Templates", &t[..k], &mut n);
-            let k = join(&mut t, &[cmf_wp2_ui::text::int(o.count() as i32 - o.templates().1 as i32, &mut [0; 11]).as_bytes(), b" notes, ",
+            let k = join(&mut t, &[cmf_wp2_ui::text::int(o.count() as i32, &mut [0; 11]).as_bytes(), b" notes, ",
                 cmf_wp2_ui::text::int(((o.bytes() + 1023) / 1024) as i32, &mut [0; 11]).as_bytes(), b" KB \xC2\xB7 Clean up"]);
             row(CLEAN_ID, b"Watch storage", &t[..k], &mut n);
             m.n_chats = n;
@@ -1050,26 +1059,12 @@ impl Ui {
                 c.name.set(b"New note");
                 put(c, &mut n);
             }
-            // + a list, + from a template (the buttons beside New note)
-            for (id, t) in [(NEW_LIST, &b"New list"[..]), (TEMPLATES, b"Templates")] {
-                let mut c = NO_CHAT;
-                (c.id, c.unread) = (id, NEW_ROW);
-                c.name.set(t);
-                put(c, &mut n);
-            }
             let (uids, k) = o.uids();
-            if k > 0 {
-                row(FILTER_ROW, [&b"Showing all notes"[..], b"Showing pinned", b"Showing lists"][usize::from(self.filter % 3)], b"Tap for all, pinned, lists", &mut n);
-            }
             // pinned first, then as Settings sorts them (uids: newest first)
             let pr = o.prefs;
             let mut order = [0usize; own::MAX_NOTES];
             let mut k2 = 0;
             for i in 0..k {
-                let f = o.flags(uids[i]);
-                if (self.filter == 1 && f & own::PIN == 0) || (self.filter == 2 && f & own::LIST == 0) {
-                    continue;
-                }
                 order[k2] = i;
                 k2 += 1;
             }
@@ -1125,8 +1120,8 @@ impl Ui {
 
     /// The watch's note behind list id `id`.
     fn own_uid(&self, id: u8) -> Option<u16> {
-        let (base, (uids, k)) = if id >= TPL_ID { (TPL_ID, own().templates()) } else { (OWN_ID, own().uids()) };
-        id.checked_sub(base).map(usize::from).filter(|&i| i < k).map(|i| uids[i])
+        let (uids, k) = own().uids();
+        id.checked_sub(OWN_ID).map(usize::from).filter(|&i| i < k).map(|i| uids[i])
     }
 
     /// Notes: what's sent for the watch's notes (an item changed), saved, the list again.
@@ -1171,32 +1166,6 @@ impl Ui {
         self.own_sync();
     }
 
-    /// Notes: the Templates button's first ones, when there are none yet (or Settings' Reset: the saved ones go).
-    fn seed_templates(&mut self, reset: bool) {
-        let o = own();
-        if !reset && o.prefs & PREF_SEEDED != 0 {
-            return;
-        }
-        if reset {
-            loop {
-                let (t, k) = o.templates();
-                if k == 0 {
-                    break;
-                }
-                o.delete(t[0]);
-            }
-        }
-        for (title, f, lines) in DEFAULT_TEMPLATES {
-            let Some(uid) = o.create(title.as_bytes()) else { break };
-            o.set_flags(uid, f | own::TEMPLATE);
-            for l in lines {
-                o.append(uid, l.as_bytes());
-            }
-        }
-        o.prefs |= PREF_SEEDED;
-        self.own_changed();
-    }
-
     /// Notes: a Settings row tapped: the next of its choices.
     fn setting(&mut self, k: u8) {
         let o = own();
@@ -1205,7 +1174,7 @@ impl Ui {
             1 => o.prefs ^= PREF_NO_PREVIEW,
             2 => o.prefs ^= PREF_NO_CONFIRM,
             3 => o.prefs ^= PREF_QUIET,
-            _ => self.seed_templates(true),
+            _ => {}
         }
         o.dirty = true;
         self.motor.mute = o.prefs & PREF_QUIET != 0;
@@ -1228,12 +1197,11 @@ impl Ui {
             if f & own::PIN != 0 { "Unpin" } else { "Pin to top" },
             core::str::from_utf8(&c[..k]).unwrap_or(""),
             if f & own::LIST != 0 { "Make a note" } else { "Make a checklist" },
-            "Save as template",
             "Delete",
         ];
         for (k, t) in rows.iter().enumerate() {
             let y = ACT_Y + k as i32 * ACT_PITCH;
-            rrect(&mut s, C - 130, y, 260, ACT_PITCH - 10, (ACT_PITCH - 10) / 2, if k == 4 { RED } else { KEYC }, BLACK);
+            rrect(&mut s, C - 130, y, 260, ACT_PITCH - 10, (ACT_PITCH - 10) / 2, if k == 3 { RED } else { KEYC }, BLACK);
             if k == 1 {
                 disc(&mut s, C - 100, y + (ACT_PITCH - 10) / 2, 10, COLOURS[colour_of(f)], KEYC);
             }
@@ -1251,11 +1219,6 @@ impl Ui {
             1 => o.set_flags(uid, (f & !(7 << own::COLOUR_SHIFT)) | (((colour_of(f) + 1) % COLOURS.len()) as u8) << own::COLOUR_SHIFT),
             2 => self.convert_own(uid),
             3 => {
-                let ok = o.copy(uid, own::TEMPLATE | (f & own::LIST)).is_some();
-                self.motor.play(if ok { haptic::DONE } else { haptic::DOUBLE });
-                self.acting = None;
-            }
-            4 => {
                 self.acting = None;
                 if o.prefs & PREF_NO_CONFIRM != 0 {
                     o.delete(uid);
@@ -1469,7 +1432,8 @@ impl Ui {
         let mut v = [0; 3];
         let mut n = 0;
         if m.picker.as_str().is_empty() {
-            for c in m.chats[..m.n_chats].iter().filter(|c| c.unread == NEW_ROW).take(3) {
+            // (Notes: + alone, whatever the tab)
+            for c in m.chats[..m.n_chats].iter().filter(|c| c.unread == NEW_ROW).take(if crate::PLAIN { 1 } else { 3 }) {
                 v[n] = c.id;
                 n += 1;
             }
@@ -1506,7 +1470,7 @@ impl Ui {
 
     /// The buttons at the bottom, over the cards: +, then a ticked box (a to-do list), a clock (a reminder).
     fn new_button(&self, s: &mut impl Surface) {
-        let (ids, n) = self.news();
+        let (_, n) = self.news();
         for k in 0..n {
             let x = Self::new_x(k, n);
             let y = NEW_Y;
@@ -1517,7 +1481,7 @@ impl Ui {
                     Surface::rect(s, x - 11, y - 2, 22, 4, 0);
                     Surface::rect(s, x - 2, y - 11, 4, 22, 0);
                 }
-                k => icon(s, if crate::PLAIN && ids[k] == TEMPLATES { 4 } else { k as u8 }, x, y, BLACK, ACCENT),
+                k => icon(s, k as u8, x, y, BLACK, ACCENT),
             }
         }
         if let Some((x, y, w, h)) = self.filter_box() {
@@ -1590,7 +1554,7 @@ impl Ui {
         // the heading over whatever scrolled under it, and the scroll dots on the right rim
         Surface::rect(&mut s, 0, 0, 466, HEAD_H, 0);
         let picker = model().picker.as_str();
-        logo::title(&mut s, 30, if !picker.is_empty() { picker } else if crate::PLAIN && self.tpl { "Templates" } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
+        logo::title(&mut s, 30, if !picker.is_empty() { picker } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
         self.unread_line(&mut s);
         self.scroll_dots(self.list_scroll, self.list_max());
     }
@@ -1650,6 +1614,12 @@ impl Ui {
                 continue;
             }
             let c = &m.chats[i];
+            if crate::PLAIN && self.tab == SETTINGS_TAB {
+                // Settings: a settings page, not cards: the setting left, its switch or value right, a rule under
+                Surface::rect(&mut s, 0, y, 466, CARD_H, 0);
+                setting_row(&mut s, c, x0 + 10, x1 - 10, y);
+                continue;
+            }
             // a status line (Syncing...): red, no badge
             let status = c.unread == STATUS_ROW;
             let unread = if status { 0 } else { c.unread };
@@ -1887,7 +1857,7 @@ impl Ui {
                 // the title too: a picker came, or went
                 Surface::rect(&mut s, 0, 0, 466, HEAD_H, 0);
                 let picker = model().picker.as_str();
-                logo::title(&mut s, 30, if !picker.is_empty() { picker } else if crate::PLAIN && self.tpl { "Templates" } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
+                logo::title(&mut s, 30, if !picker.is_empty() { picker } else if let Some(t) = crate::TABS.get(usize::from(self.tab)) { t } else { crate::NAME }, ACCENT);
                 self.unread_line(&mut s);
                 self.scroll_dots(self.list_scroll, self.list_max());
             }
@@ -2633,9 +2603,6 @@ impl Ui {
                         }
                         self.list_scroll = 0;
                         if crate::PLAIN {
-                            self.tpl = false;
-                        }
-                        if crate::PLAIN {
                             // the watch's notes only under Notes; the phone's rows of the last tab till its come
                             phone().1 = 0;
                             self.merge();
@@ -2662,21 +2629,12 @@ impl Ui {
                     if crate::PLAIN {
                         self.own_open = None;
                     }
-                    if crate::PLAIN && id == TEMPLATES {
-                        // the templates as the list (the crown button: the notes again)
+                    if crate::PLAIN && self.tab == 0 && id == NEW_NOTE {
+                        // a note of the watch's, no phone needed: the keyboard asks its title, then its text (held in
+                        // the list, it can be made a checklist)
                         self.motor.play(haptic::TICK);
-                        self.seed_templates(false);
-                        self.tpl = true;
-                        self.list_scroll = 0;
-                        self.merge();
-                        return self.draw();
-                    }
-                    if crate::PLAIN && self.tab == 0 && matches!(id, NEW_NOTE | NEW_LIST) {
-                        // a note (a checklist) of the watch's, no phone needed: the keyboard asks its title, then its
-                        // text (its first line to do)
-                        self.motor.play(haptic::TICK);
-                        self.making = if id == NEW_LIST { own::LIST } else { 0 };
-                        model().apply(if id == NEW_LIST { b"H\x01New list" } else { b"H\x01New note" });
+                        self.making = 0;
+                        model().apply(b"H\x01New note");
                         self.head_at = self.api.now();
                         self.ask = 1;
                         self.n_typed = 0;
@@ -2711,32 +2669,6 @@ impl Ui {
                     self.own_open = None;
                     if id >= SET_ID {
                         return self.setting(id - SET_ID);
-                    }
-                    if id == FILTER_ROW {
-                        self.filter = (self.filter + 1) % 3;
-                        self.motor.play(haptic::TICK);
-                        self.merge();
-                        self.list_scroll = 0;
-                        return self.draw();
-                    }
-                    if self.tpl {
-                        // a template: a new note like it
-                        let Some(t) = self.own_uid(id) else { return };
-                        let f = own().flags(t) & own::LIST;
-                        self.tpl = false;
-                        match own().copy(t, f) {
-                            Some(uid) => {
-                                self.own_sync();
-                                self.show_own(uid);
-                                self.motor.play(haptic::DONE);
-                                return self.go(Screen::Chat);
-                            }
-                            None => {
-                                self.motor.play(haptic::DOUBLE);
-                                self.merge();
-                                return self.draw();
-                            }
-                        }
                     }
                     if id == CLEAN_ID {
                         self.motor.play(haptic::TICK);
