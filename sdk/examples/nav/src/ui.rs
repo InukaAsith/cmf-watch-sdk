@@ -96,6 +96,11 @@ fn main(api: &'static Api) -> i32 {
     // the map view moves under the finger, a whole frame at a time (no flicker)
     api.touch_moves(true);
     let _ = api.whole_frames(true);
+    // the street map's buffer (scene.rs takes none of its own since Maps 25), RAM from the loader (a static would
+    // not fit the app's 128 KiB). Without it every scene the phone sent was dropped: the route alone, no streets.
+    if let Some(b) = api.memory(crate::SCENE_CAP) {
+        scene().set_buf(b);
+    }
     // the map view drawn once into a canvas, its window flipped to the panel: a drag copies rows, no drawing
     ui.canvas = Canvas::new(api);
     api.keep_screen_on(true);

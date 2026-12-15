@@ -29,6 +29,7 @@ use cmf_wp2_ui::dial::Act;
 use cmf_wp2_ui::draw::{arc, disc, rrect};
 use cmf_wp2_ui::font;
 use cmf_wp2_ui::haptic::{self, Motor};
+use cmf_wp2_ui::motion::Fling;
 use cmf_wp2_ui::{C, Surface};
 
 cmf_wp2_app::entry!(main);
@@ -124,6 +125,12 @@ struct Ui {
     down: Option<(i32, i32)>,
     /// a drag up or down under way: how far it has scrolled (px)
     dragged: Option<i32>,
+    /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
+    fling: Fling,
+    caught: bool,
+    /// the least time between frames: FRAME_MS drawing on the panel itself, less with whole frames (a frame drawn
+    /// soon after the last never shows torn)
+    frame_ms: u32,
     note: [u8; 80],
     n_note: usize,
     recent: [([u8; 48], usize); RECENT],
@@ -171,6 +178,8 @@ fn main(api: &'static Api) -> i32 {
     // pages scroll under the finger as it moves
     api.touch_moves(true);
     api.keep_screen_on(true);
+    // whole frames to the panel: a page redrawn under the finger never shows half drawn, so frames can come faster
+    let whole = api.whole_frames(true) == 0;
     // the app's state in its own memory, not on the 8 KB stack (an overflow there takes the watch down)
     static mut UI: core::mem::MaybeUninit<Ui> = core::mem::MaybeUninit::uninit();
     let ui = unsafe { &mut *core::ptr::addr_of_mut!(UI) }.write(Ui {
@@ -182,6 +191,9 @@ fn main(api: &'static Api) -> i32 {
         scroll: 0,
         down: None,
         dragged: None,
+        fling: Fling::new(),
+        caught: false,
+        frame_ms: FRAME_MS,
         note: [0; 80],
         n_note: 0,
         recent: [([0; 48], 0); RECENT],
@@ -210,6 +222,9 @@ fn main(api: &'static Api) -> i32 {
         shown_at: 0,
         due: false,
     });
+    if whole {
+        ui.frame_ms = 20;
+    }
     ui.draw();
     let _ = api.send(b"R");
     let mut msg = [0u8; MSG_MAX];
@@ -220,8 +235,9 @@ fn main(api: &'static Api) -> i32 {
         if ui.loading() {
             ui.due = true;
         }
-        let pace = ui.due.then(|| FRAME_MS.saturating_sub(api.now().wrapping_sub(ui.shown_at)));
-        let w = [ui.motor.wait(), hold, pace].into_iter().flatten().min().unwrap_or(u32::MAX);
+        ui.fling_step();
+        let pace = ui.due.then(|| ui.frame_ms.saturating_sub(api.now().wrapping_sub(ui.shown_at)));
+        let w = [ui.fling.wait(), ui.motor.wait(), hold, pace].into_iter().flatten().min().unwrap_or(u32::MAX);
         // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
         api.swipe_back(ui.screen == Screen::Keys);
         let e = api.event(ui.keys.dict.wait_ms(w));
@@ -238,7 +254,7 @@ fn main(api: &'static Api) -> i32 {
             ui.motor.play(haptic::TICK);
             api.show();
         }
-        if ui.due && api.now().wrapping_sub(ui.shown_at) >= FRAME_MS {
+        if ui.due && api.now().wrapping_sub(ui.shown_at) >= ui.frame_ms {
             ui.draw();
         }
         let Some(e) = e else { continue };
@@ -500,7 +516,7 @@ impl Ui {
     }
 
     fn later(&mut self) {
-        if self.api.now().wrapping_sub(self.shown_at) >= FRAME_MS {
+        if self.api.now().wrapping_sub(self.shown_at) >= self.frame_ms {
             self.draw();
         } else {
             self.due = true;
@@ -796,6 +812,10 @@ impl Ui {
         self.down = Some((x, y));
         self.down_at = self.api.now();
         self.dragged = None;
+        // a touch stops a fling where it is (and is no tap)
+        self.caught = self.fling.active();
+        self.fling.reset();
+        self.fling.track(self.api.now(), y);
         if self.screen != Screen::Keys {
             return;
         }
@@ -884,11 +904,30 @@ impl Ui {
             return;
         }
         let dy = i32::from(e.y) - y;
+        self.fling.track(self.api.now(), i32::from(e.y));
         if self.dragged.is_none() && dy.abs() <= DRAG {
             return;
         }
         self.scroll_drag(dy - self.dragged.unwrap_or(0));
         self.dragged = Some(dy);
+    }
+
+    /// A fling's next frame: it ends at an end (or off a page).
+    fn fling_step(&mut self) {
+        if !self.fling.active() {
+            return;
+        }
+        let d = self.fling.step(self.api.now());
+        if !matches!(self.screen, Screen::Reader | Screen::Page) || self.video {
+            return self.fling.stop();
+        }
+        if d != 0 {
+            let before = (self.scroll, self.pscroll);
+            self.scroll_drag(d);
+            if (self.scroll, self.pscroll) == before {
+                self.fling.stop();
+            }
+        }
     }
 
     fn scroll_drag(&mut self, dy: i32) {
@@ -912,8 +951,15 @@ impl Ui {
         // dragged with the moves: the rest of the way, never a tap
         if let Some(done) = self.dragged.take() {
             if e.y != 0 {
+                self.fling.track(self.api.now(), i32::from(e.y));
                 self.scroll_drag(dy - done);
             }
+            // the finger's speed goes on
+            self.fling.release(self.api.now());
+            return;
+        }
+        // the touch stopped a fling: no tap
+        if core::mem::take(&mut self.caught) {
             return;
         }
         let dragged = dy.abs() > DRAG && e.y != 0;

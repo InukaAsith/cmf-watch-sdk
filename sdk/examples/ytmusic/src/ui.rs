@@ -13,6 +13,7 @@ use cmf_wp2_ui::draw::{arc, disc, ring, rrect};
 use cmf_wp2_ui::font::{self, centre, clip, fitted};
 use cmf_wp2_ui::geom::chord;
 use cmf_wp2_ui::haptic::{self, Motor};
+use cmf_wp2_ui::motion::Fling;
 use cmf_wp2_ui::{C, Surface};
 
 cmf_wp2_app::entry!(main);
@@ -185,6 +186,9 @@ struct Ui {
     down: Option<(i32, i32)>,
     /// the list dragged under the finger: its scroll when the drag began
     drag: Option<i32>,
+    /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
+    fling: Fling,
+    caught: bool,
     motor: Motor,
     dial: Dial,
     /// delete held on the keys: it repeats
@@ -984,6 +988,10 @@ impl Ui {
                 let (x, y) = (i32::from(e.x), i32::from(e.y));
                 self.down = Some((x, y));
                 self.drag = None;
+                // a touch stops a fling where it is (and is no tap)
+                self.caught = self.fling.active();
+                self.fling.reset();
+                self.fling.track(self.api.now(), y);
                 if self.screen == Screen::Dial {
                     if (70..160).contains(&y) && (x - C).abs() < 150 {
                         // the typed text: back to the keys
@@ -1036,6 +1044,7 @@ impl Ui {
             TOUCH_MOVE if self.screen == Screen::List => {
                 let Some((_, y0)) = self.down else { return false };
                 let dy = i32::from(e.y) - y0;
+                self.fling.track(self.api.now(), i32::from(e.y));
                 if self.drag.is_none() && dy.abs() <= DRAG {
                     return false;
                 }
@@ -1051,9 +1060,18 @@ impl Ui {
                 // a drag scrolls, it never plays what is under the finger
                 if let Some(from) = self.drag.take() {
                     if (e.x, e.y) != (0, 0) && self.screen == Screen::List {
+                        self.fling.track(self.api.now(), i32::from(e.y));
                         self.scroll = (from - (i32::from(e.y) - y)).clamp(0, self.list_max());
                     }
+                    // the finger's speed goes on
+                    if self.screen == Screen::List {
+                        self.fling.release(self.api.now());
+                    }
                     return true;
+                }
+                // the touch stopped a fling: no tap
+                if core::mem::take(&mut self.caught) {
+                    return false;
                 }
                 // a finger that moved (an older loader: no moves; a swipe anywhere) is no tap
                 let (ux, uy) = (i32::from(e.x), i32::from(e.y));
@@ -1208,6 +1226,27 @@ impl Ui {
         true
     }
 
+    /// A fling's next frame: `true` when the list moved (draw it); it ends at an end or off the list.
+    fn fling_step(&mut self) -> bool {
+        if !self.fling.active() {
+            return false;
+        }
+        let d = self.fling.step(self.api.now());
+        if self.screen != Screen::List {
+            self.fling.stop();
+            return false;
+        }
+        let next = (self.scroll - d).clamp(0, self.list_max());
+        if next == self.scroll {
+            if d != 0 {
+                self.fling.stop();
+            }
+            return false;
+        }
+        self.scroll = next;
+        true
+    }
+
     /// How long the next wait may be.
     fn wait(&self) -> u32 {
         let now = self.api.now();
@@ -1222,7 +1261,8 @@ impl Ui {
         if let Some(h) = hold {
             ms = ms.min(h);
         }
-        ms
+        // a fling's next frame
+        ms.min(self.fling.wait().unwrap_or(u32::MAX))
     }
 }
 
@@ -1368,6 +1408,8 @@ fn main(api: &'static Api) -> i32 {
         pressed: None,
         down: None,
         drag: None,
+        fling: Fling::new(),
+        caught: false,
         motor: Motor::new(api),
         dial: Dial::new(),
             rep: Repeat::new(),
@@ -1400,6 +1442,7 @@ fn main(api: &'static Api) -> i32 {
             let o = ui.dict.tick(api);
             dirty |= ui.voice_out(o);
         }
+        dirty |= ui.fling_step();
         // something to draw already (a message, voice typing): no waiting before it
         // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
         api.swipe_back(matches!(ui.screen, Screen::Search | Screen::Dial | Screen::Voice));

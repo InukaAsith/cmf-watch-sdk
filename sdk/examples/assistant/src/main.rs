@@ -21,7 +21,7 @@ pub const VOICE: bool = false;
 /// A list row held: delete it (after a confirm)
 pub const DELETE: bool = true;
 pub const TABS: &[&str] = &[];
-pub const QUICK_TITLE: &str = "Ask";
+pub const QUICK_TITLE: &str = "Settings";
 /// The name at the top, beside the app's icon.
 pub const NAME: &str = "Gemini";
 /// The app's colours: its accent (buttons, badges, the heading's dot), our bubbles, theirs.

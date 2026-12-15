@@ -154,6 +154,131 @@ impl Tween {
     }
 }
 
+/// Kinetic scrolling: a drag lifted while moving carries on at the finger's speed and slows to a stop, as on a phone.
+/// [`track`](Fling::track) the finger (each TOUCH_DOWN and TOUCH_MOVE), [`release`](Fling::release) at the lift, then
+/// each frame [`step`](Fling::step) gives the pixels to scroll since the last (the finger's sign: down > 0) until it
+/// is done; [`wait`](Fling::wait) is the event wait while it runs. Time-based: a slow frame scrolls further, never
+/// slower. A touch or an edge [`stop`](Fling::stop)s it.
+#[derive(Clone, Copy)]
+pub struct Fling {
+    /// the finger's last points (ms, px), newest at `n - 1` (a ring of SAMPLES)
+    at: [(u32, i32); Fling::SAMPLES],
+    n: usize,
+    /// speed, px per ms × 256 (0: still)
+    v: i32,
+    /// the last step's time
+    t: u32,
+    /// sub-pixel distance carried to the next step (× 256)
+    frac: i32,
+}
+
+impl Fling {
+    const SAMPLES: usize = 6;
+    /// The finger's speed is measured over its last this many ms.
+    const WINDOW: u32 = 90;
+    /// Slower than this (px/ms × 256) at the lift: no fling; it stops once below `END`.
+    const START: i32 = 80;
+    const END: i32 = 10;
+    /// At most this fast (px/ms × 256: 6 px a ms).
+    const MAX: i32 = 6 * 256;
+    /// Friction: the speed falls by e every this many ms (iOS's normal deceleration is about 325).
+    const TAU: i32 = 325;
+    /// A frame every this many ms while flinging.
+    pub const FRAME_MS: u32 = 16;
+
+    pub const fn new() -> Fling {
+        Fling { at: [(0, 0); Fling::SAMPLES], n: 0, v: 0, t: 0, frac: 0 }
+    }
+
+    /// The finger at `y` (TOUCH_DOWN starts again: `reset` first).
+    pub fn track(&mut self, now: u32, y: i32) {
+        if self.n == Self::SAMPLES {
+            self.at.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.at[self.n] = (now, y);
+        self.n += 1;
+    }
+
+    /// A new touch: no samples, no fling.
+    pub fn reset(&mut self) {
+        self.n = 0;
+        self.stop();
+    }
+
+    pub fn stop(&mut self) {
+        self.v = 0;
+        self.frac = 0;
+    }
+
+    /// The finger's speed now (px/ms × 256), from its points in the last WINDOW ms; 0 when it stopped before lifting.
+    fn speed(&self, now: u32) -> i32 {
+        if self.n < 2 {
+            return 0;
+        }
+        let (t1, y1) = self.at[self.n - 1];
+        // held still before the lift: no fling
+        if now.wrapping_sub(t1) > Self::WINDOW / 2 {
+            return 0;
+        }
+        let mut k = self.n - 1;
+        while k > 0 && t1.wrapping_sub(self.at[k - 1].0) <= Self::WINDOW {
+            k -= 1;
+        }
+        let (t0, y0) = self.at[k];
+        let dt = t1.wrapping_sub(t0) as i32;
+        if dt <= 0 {
+            return 0;
+        }
+        ((y1 - y0) * 256 / dt).clamp(-Self::MAX, Self::MAX)
+    }
+
+    /// The lift: flings if the finger was moving fast enough. `true`: it runs (step it every frame).
+    pub fn release(&mut self, now: u32) -> bool {
+        let v = self.speed(now);
+        self.n = 0;
+        self.frac = 0;
+        self.v = if v.abs() >= Self::START { v } else { 0 };
+        self.t = now;
+        self.v != 0
+    }
+
+    pub fn active(&self) -> bool {
+        self.v != 0
+    }
+
+    /// The event wait while it runs: the next frame.
+    pub fn wait(&self) -> Option<u32> {
+        self.active().then_some(Self::FRAME_MS)
+    }
+
+    /// Pixels to scroll since the last step (0 when done or between pixels); the speed falls with the time passed.
+    pub fn step(&mut self, now: u32) -> i32 {
+        if self.v == 0 {
+            return 0;
+        }
+        let dt = (now.wrapping_sub(self.t) as i32).clamp(0, 100);
+        self.t = now;
+        // v(t) = v·e^(-t/τ): over dt, the distance v·τ·(1 - e^(-dt/τ)), here to second order
+        let decay = dt * 256 / Self::TAU; // dt/τ × 256
+        let keep = (256 - decay + decay * decay / 512).max(0); // e^(-dt/τ) × 256
+        let dist = self.v * dt - self.v * dt / 256 * decay / 2 + self.frac; // × 256
+        self.v = self.v * keep / 256;
+        if self.v.abs() < Self::END {
+            self.v = 0;
+        }
+        let px = dist / 256;
+        self.frac = dist - px * 256;
+        px
+    }
+}
+
+impl Default for Fling {
+    fn default() -> Self {
+        Fling::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +339,55 @@ mod tests {
         let mut t = Tween { ease: ease_out, ..Tween::at(0) };
         t.go(ONE, u32::MAX - 10, 40);
         assert!(t.value(9) > ONE / 2 && !t.done(9) && t.done(30));
+    }
+    #[test]
+    fn fling_carries_on_and_stops() {
+        let mut f = Fling::new();
+        // a quick flick down: 60 px in 40 ms (1.5 px/ms)
+        for (t, y) in [(1000, 100), (1010, 115), (1020, 130), (1030, 145), (1040, 160)] {
+            f.track(t, y);
+        }
+        assert!(f.release(1045) && f.wait() == Some(Fling::FRAME_MS));
+        let (mut t, mut sum, mut last) = (1045, 0, 10_000);
+        let mut steps = 0;
+        while f.active() && steps < 1000 {
+            t += 16;
+            let d = f.step(t);
+            assert!(d >= 0 && d <= last + 1, "slows down");
+            last = d;
+            sum += d;
+            steps += 1;
+        }
+        assert!(!f.active() && steps < 200, "{steps}");
+        // ~ v·τ = 1.5 × 325 ≈ 490 px
+        assert!((380..560).contains(&sum), "{sum}");
+        // the same flick in slow frames goes about as far
+        let mut g = Fling::new();
+        for (t, y) in [(0, 0), (10, 15), (20, 30), (30, 45), (40, 60)] {
+            g.track(t, y);
+        }
+        g.release(45);
+        let (mut t, mut far) = (45, 0);
+        while g.active() {
+            t += 60;
+            far += g.step(t);
+        }
+        assert!((far - sum).abs() < 80, "{far} {sum}");
+    }
+
+    #[test]
+    fn fling_needs_a_moving_finger() {
+        let mut f = Fling::new();
+        f.track(0, 0);
+        f.track(500, 4);
+        assert!(!f.release(505), "slow");
+        f.track(0, 0);
+        f.track(20, 40);
+        assert!(!f.release(200), "held still before the lift");
+        f.track(0, 0);
+        f.track(20, -40);
+        assert!(f.release(25) && f.step(41) < 0, "up flings up");
+        f.reset();
+        assert!(!f.active() && f.step(60) == 0);
     }
 }

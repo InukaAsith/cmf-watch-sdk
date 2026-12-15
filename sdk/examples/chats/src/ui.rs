@@ -15,7 +15,7 @@ use cmf_wp2_ui::repeat::Repeat;
 use cmf_wp2_ui::draw::{arc, disc, ring, rrect};
 use cmf_wp2_ui::geom::chord;
 use cmf_wp2_ui::haptic::{self, Motor};
-use cmf_wp2_ui::motion::isqrt;
+use cmf_wp2_ui::motion::{isqrt, Fling};
 use cmf_wp2_ui::font::{self, centre, clip, fitted, wrap};
 use cmf_wp2_ui::text::{dots_centre, fit};
 use cmf_wp2_ui::{logo, C, Surface};
@@ -387,6 +387,9 @@ struct Ui {
     down_at: u32,
     /// a drag up or down under way: how far it has scrolled (px)
     dragged: Option<i32>,
+    /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
+    fling: Fling,
+    caught: bool,
     /// WhatsApp: the message held (its menu: reactions, Reply), and the one the typing replies to
     menu: Option<u8>,
     /// the menu's second page: Delete for me / for everyone
@@ -446,6 +449,9 @@ fn main(api: &'static Api) -> i32 {
     api.own_back(true);
     // the lists and the chat scroll under the finger as it moves
     api.touch_moves(true);
+    // whole frames to the panel: a list redrawn under the finger never shows half drawn (an older loader, or no
+    // memory for the back buffer: drawn as before)
+    let _ = api.whole_frames(true);
     // before the emoji take the icon's memory
     logo::load(app_icon_bytes());
     emoji::init(api);
@@ -470,6 +476,8 @@ fn main(api: &'static Api) -> i32 {
         down: None,
         down_at: 0,
         dragged: None,
+        fling: Fling::new(),
+        caught: false,
         menu: None,
         del: false,
         doomed: None,
@@ -531,6 +539,13 @@ fn main(api: &'static Api) -> i32 {
             }
             SPIN_MS
         });
+        // a fling under way: its next frame (an edge, or a screen that doesn't scroll, ends it)
+        if ui.fling.active() {
+            let d = ui.fling.step(now);
+            if !ui.scrolls() || (d != 0 && !ui.drag(d)) {
+                ui.fling.stop();
+            }
+        }
         if ui.due && now.wrapping_sub(ui.shown_at) >= FRAME_MS {
             ui.refresh();
         }
@@ -555,7 +570,7 @@ fn main(api: &'static Api) -> i32 {
         let paced = ui.due.then(|| FRAME_MS.saturating_sub(now.wrapping_sub(ui.shown_at)).max(1));
         ui.sync_step();
         let sync = (ui.sync_bar() && ui.screen == Screen::List).then_some(SYNC_MS);
-        let wait = [ui.motor.wait(), flash, hold, again, asked, spin, paced, relist, sync, empty, ui.voice.wait().filter(|_| crate::VOICE)].into_iter().flatten().min().unwrap_or(u32::MAX);
+        let wait = [ui.fling.wait(), ui.motor.wait(), flash, hold, again, asked, spin, paced, relist, sync, empty, ui.voice.wait().filter(|_| crate::VOICE)].into_iter().flatten().min().unwrap_or(u32::MAX);
         let wait = ui.dict.wait_ms(wait);
         // the right swipe is back on a keyboard (it closes it), else it is no back (only the crown press)
         api.swipe_back(matches!(ui.screen, Screen::Quick | Screen::Qwerty | Screen::Dial | Screen::Emoji | Screen::Voice));
@@ -702,11 +717,16 @@ fn main(api: &'static Api) -> i32 {
                 ui.down = Some((e.x as i32, e.y as i32));
                 ui.down_at = api.now();
                 ui.dragged = None;
+                // a touch stops a fling where it is (and is no tap)
+                ui.caught = ui.fling.active();
+                ui.fling.reset();
+                ui.fling.track(api.now(), e.y as i32);
             }
             // up or down (not across: a swipe replies), the screen goes with the finger; the emoji turn at the lift
             TOUCH_MOVE if ui.scrolls() && ui.screen != Screen::Emoji => {
                 if let Some((x, y)) = ui.down {
                     let (dx, dy) = (e.x as i32 - x, e.y as i32 - y);
+                    ui.fling.track(api.now(), e.y as i32);
                     if ui.dragged.is_some() || (dy.abs() > DRAG && dy.abs() >= dx.abs()) {
                         ui.drag(dy - ui.dragged.unwrap_or(0));
                         ui.dragged = Some(dy);
@@ -717,8 +737,16 @@ fn main(api: &'static Api) -> i32 {
                 if let Some(done) = ui.dragged.take() {
                     // the rest of the way to the lift; never a tap, a hold or a swipe
                     if let Some((_, y)) = ui.down.take().filter(|_| (e.x, e.y) != (0, 0)) {
+                        ui.fling.track(api.now(), e.y as i32);
                         ui.drag(e.y as i32 - y - done);
                     }
+                    // the finger's speed goes on (not the emoji pages: a page a drag)
+                    if ui.screen != Screen::Emoji {
+                        ui.fling.release(api.now());
+                    }
+                } else if core::mem::take(&mut ui.caught) {
+                    // the touch stopped a fling: no tap
+                    ui.down = None;
                 } else if let Some((x, y)) = ui.down.take() {
                     let (dx, dy) = (e.x as i32 - x, e.y as i32 - y);
                     let held = api.now().wrapping_sub(ui.down_at) > 450 && dy.abs() <= DRAG && dx.abs() <= DRAG;
@@ -1985,7 +2013,8 @@ impl Ui {
             }
             let top = bottom - bubble_h(&m.msgs[i]);
             if (top..bottom).contains(&y) {
-                return Some(i as u8);
+                // a gap bar is no message: nothing to reply to or react on
+                return (m.msgs[i].kind != GAP_KIND).then_some(i as u8);
             }
             bottom = top - GAP;
         }
@@ -2087,12 +2116,13 @@ impl Ui {
 
     /// A drag of `dy` px (down > 0): the content follows the finger.
     #[inline(never)]
-    fn drag(&mut self, dy: i32) {
+    /// `false`: it went no further (an end, or a screen that doesn't scroll).
+    fn drag(&mut self, dy: i32) -> bool {
         match self.screen {
             Screen::List => {
                 let next = (self.list_scroll - dy).clamp(0, self.list_max());
                 if next == self.list_scroll {
-                    return;
+                    return false;
                 }
                 self.list_scroll = next;
             }
@@ -2100,22 +2130,26 @@ impl Ui {
                 // chat_scroll counts up towards older messages, which sit above
                 let next = (self.chat_scroll + dy).clamp(0, self.chat_max);
                 if next == self.chat_scroll {
-                    return;
+                    return false;
                 }
                 self.chat_scroll = next;
             }
             Screen::Quick => {
                 let next = (self.quick_scroll - dy).clamp(0, self.quick_max());
                 if next == self.quick_scroll {
-                    return;
+                    return false;
                 }
                 self.quick_scroll = next;
             }
             // up: the next page
-            Screen::Emoji => return self.em_turn(if dy < 0 { 1 } else { -1 }),
-            _ => return,
+            Screen::Emoji => {
+                self.em_turn(if dy < 0 { 1 } else { -1 });
+                return true;
+            }
+            _ => return false,
         }
         self.refresh();
+        true
     }
 
     fn crown(&mut self, d: i16) {
@@ -2457,6 +2491,9 @@ fn bubble_h(msg: &Msg) -> i32 {
         // not come yet: nothing, its gap taken back
         return -GAP;
     }
+    if crate::VOICE && msg.kind == GAP_KIND {
+        return GAP_H;
+    }
     (if crate::VOICE && msg.react != 0 { REACT_H } else { 0 }) + match msg.img.filter(|i| i.ok) {
         Some(img) => img.size().1 + if msg.text.as_str().is_empty() { 0 } else { LINE + 8 },
         None if crate::PLAIN => lines(msg).n.max(1) as i32 * LINE + if matches!(msg.kind, 3 | 4) { 12 } else { 2 },
@@ -2466,6 +2503,19 @@ fn bubble_h(msg: &Msg) -> i32 {
 
 /// A voice note's kind (WhatsApp): its text the length.
 const VOICE_KIND: u8 = 5;
+/// WhatsApp: where the phone's catch-up after a long time away left messages out; its text the note.
+const GAP_KIND: u8 = 6;
+const GAP_H: i32 = 48;
+
+/// A gap: a dotted bar across the feed, its note under it in grey (no bubble: it is nobody's message).
+fn gap_bar(s: &mut Band, msg: &Msg, top: i32) {
+    Surface::rect(s, 0, top, 466, GAP_H, 0);
+    for k in -7..=7 {
+        Surface::rect(s, C + k * 14 - 2, top + 6, 4, 4, GREY);
+    }
+    let (t, _) = clip(msg.text.as_str(), 300);
+    centre(s, C, top + 18, t, GREY);
+}
 const VOICE_W: i32 = 230;
 
 /// A voice note: play (or stop, while it plays), a waveform, its length.
@@ -2509,6 +2559,9 @@ fn typing_bubble(s: &mut Band, top: i32) {
 fn draw_bubble(s: &mut Band, m: &Model, msg: &Msg, top: i32, playing: bool) {
     if crate::VOICE && msg.kind == VOICE_KIND {
         return voice_bubble(s, msg, top, playing);
+    }
+    if crate::VOICE && msg.kind == GAP_KIND {
+        return gap_bar(s, msg, top);
     }
     if let Some(img) = msg.img.filter(|i| i.ok) {
         let (w, h) = img.size();

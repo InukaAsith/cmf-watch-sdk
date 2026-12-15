@@ -11,6 +11,7 @@ use cmf_wp2_app::{Api, Event, BUTTON, CROWN, FILE_CHUNK, MESSAGE, MSG_MAX, PAUSE
 use cmf_wp2_ui::color::{rgb565, Rgb, BLACK};
 use cmf_wp2_ui::draw::{arc, disc, rrect};
 use cmf_wp2_ui::font::{self, fitted};
+use cmf_wp2_ui::motion::Fling;
 use cmf_wp2_ui::geom::chord;
 use cmf_wp2_ui::haptic::{self, Motor};
 use cmf_wp2_ui::{C, Surface};
@@ -194,6 +195,9 @@ struct Ui {
     down: Option<(i32, i32)>,
     /// the gallery dragged up or down: how far it has scrolled (px)
     dragged: Option<i32>,
+    /// the lift's speed carried on (kinetic scrolling), and a touch that only caught a fling (no tap)
+    fling: Fling,
+    caught: bool,
     motor: Motor,
 }
 
@@ -360,11 +364,25 @@ impl Ui {
         (i >= 0 && (i as usize) < gallery().n).then_some(i as usize)
     }
 
-    fn scroll_by(&mut self, d: i32) {
+    /// `false`: at an end, it went no further.
+    fn scroll_by(&mut self, d: i32) -> bool {
         let next = (self.scroll + d).clamp(0, self.max_scroll());
-        if next != self.scroll {
-            self.scroll = next;
-            self.draw_gallery_(false);
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
+        self.draw_gallery_(false);
+        true
+    }
+
+    /// A fling's next frame (it ends at an end, or off the gallery).
+    fn fling_step(&mut self) {
+        if !self.fling.active() {
+            return;
+        }
+        let d = self.fling.step(self.api.now());
+        if self.screen != Screen::Gallery || (d != 0 && !self.scroll_by(-d)) {
+            self.fling.stop();
         }
     }
 
@@ -783,10 +801,15 @@ impl Ui {
             TOUCH_DOWN => {
                 self.down = Some((i32::from(e.x), i32::from(e.y)));
                 self.dragged = None;
+                // a touch stops a fling where it is (and is no tap)
+                self.caught = self.fling.active();
+                self.fling.reset();
+                self.fling.track(self.api.now(), i32::from(e.y));
             }
             TOUCH_MOVE if self.screen == Screen::Gallery => {
                 let Some((_, y)) = self.down else { return false };
                 let dy = i32::from(e.y) - y;
+                self.fling.track(self.api.now(), i32::from(e.y));
                 if self.dragged.is_some() || dy.abs() > DRAG {
                     self.scroll_by(self.dragged.unwrap_or(0) - dy);
                     self.dragged = Some(dy);
@@ -799,10 +822,15 @@ impl Ui {
                     // dragged with the moves: the rest of the way, never a tap
                     Screen::Gallery if self.dragged.is_some() => {
                         if e.y != 0 {
+                            self.fling.track(self.api.now(), i32::from(e.y));
                             self.scroll_by(self.dragged.unwrap_or(0) - dy);
                         }
                         self.dragged = None;
+                        // the finger's speed goes on
+                        self.fling.release(self.api.now());
                     }
+                    // the touch stopped a fling: no tap
+                    Screen::Gallery if core::mem::take(&mut self.caught) => {}
                     Screen::Gallery => {
                         if dy.abs() > DRAG {
                             self.scroll_by(-dy);
@@ -864,12 +892,16 @@ fn main(api: &'static Api) -> i32 {
         save_list: false,
         down: None,
         dragged: None,
+        fling: Fling::new(),
+        caught: false,
         motor: Motor::new(api),
     };
     // the button is ours: back from a picture; from the gallery it leaves the app
     api.own_back(true);
     // the gallery scrolls under the finger as it moves
     api.touch_moves(true);
+    // whole frames to the panel: the gallery redrawn under the finger never shows half drawn
+    let _ = api.whole_frames(true);
     // back is the crown press: the right swipe moves what is under the finger
     // no keyboard here: the right swipe is never back (only the crown press)
     api.swipe_back(false);
@@ -882,7 +914,8 @@ fn main(api: &'static Api) -> i32 {
         let e = match ahead.take() {
             Some(e) => Some(e),
             None => {
-                let w = [ui.motor.wait(), ui.ask_wait(), ask.wait(api.now())].into_iter().flatten().min().unwrap_or(u32::MAX);
+                ui.fling_step();
+                let w = [ui.fling.wait(), ui.motor.wait(), ui.ask_wait(), ask.wait(api.now())].into_iter().flatten().min().unwrap_or(u32::MAX);
                 api.event(w)
             }
         };
