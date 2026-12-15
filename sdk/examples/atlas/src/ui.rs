@@ -400,6 +400,8 @@ struct Ui {
     asked: Option<(i32, i32)>,
     /// that scene asked: 0 close, 1 wide (main roads and names over a few km), 2 far (the farthest zoom)
     wide: u8,
+    /// the map is in a route's frame (its scene, and those asked round its steps): Home asks for one round us
+    route_frame: bool,
     /// last heard of (asks again when it stalls), tries left
     pic_at: u32,
     pic_tries: u8,
@@ -514,6 +516,7 @@ impl Ui {
         if round.is_none() {
             // round us: as wide as Home's zoom wants
             self.wide = level(HOME_K[usize::from(self.zoom)], 0);
+            self.route_frame = false;
         }
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.asked = round;
@@ -628,7 +631,7 @@ impl Ui {
         self.pressed = None;
         self.key_on = None;
         self.hold = None;
-        if s == Screen::Home && self.asked == Some(ROUTE_SCENE) {
+        if s == Screen::Home && self.route_frame {
             // a fresh map round us (a route's scene is in its own frame)
             self.at = None;
             self.dropped = None;
@@ -870,6 +873,12 @@ impl Ui {
         }
         self.draw_buttons();
         self.draw_clear();
+        // the area we are in, by the clock: where a bus has got to
+        if scene().active {
+            if let Some(t) = render::area_name(scene(), scene().me) {
+                render::rim_text(&mut self.s, t, SOFT);
+            }
+        }
     }
 
     fn draw_buttons(&mut self) {
@@ -1618,9 +1627,10 @@ impl Ui {
         }
         // the route's box in the panel between the header and Start
         let (w, h) = ((hi.0 - lo.0).max(1), (hi.1 - lo.1).max(1));
+        // (a long bus ride's too: ~40 km across at the farthest)
         let k = (300 * 256 / w)
             .min((START.0 - ROUTE_TOP - 50) * 256 / h)
-            .clamp(8, 320);
+            .clamp(2, 320);
         View {
             at: ((lo.0 + hi.0) / 2, (lo.1 + hi.1) / 2),
             screen: (C, (ROUTE_TOP + START.0) / 2),
@@ -1869,6 +1879,12 @@ impl Ui {
                     self.step = k;
                     self.motor.play(haptic::TICK);
                     self.draw();
+                    // a long route's map is a wide one: the streets round a step up close come as their own scene,
+                    // the whole route's again from those kept
+                    if scene().id == scene().want {
+                        let v = self.route_view();
+                        self.want_more(v.at, v.k);
+                    }
                 }
             }
             Screen::Pick => {
@@ -2444,6 +2460,7 @@ impl Ui {
         nav().n_pts = 0;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.asked = Some(ROUTE_SCENE);
+        self.route_frame = true;
         scene().want = self.next_id;
         self.pic_at = self.api.now();
         self.pic_tries = 2;
@@ -2464,6 +2481,7 @@ impl Ui {
         nav().n_pts = 0;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.asked = Some(ROUTE_SCENE);
+        self.route_frame = true;
         scene().want = self.next_id;
         self.pic_at = self.api.now();
         self.pic_tries = 2;
@@ -2475,6 +2493,7 @@ impl Ui {
     fn focus_scene(&mut self) -> u8 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.asked = Some(FOCUS_SCENE);
+        self.route_frame = false;
         scene().want = self.next_id;
         self.pic_at = self.api.now();
         self.pic_tries = 2;
@@ -2724,6 +2743,7 @@ fn main(api: &'static Api) -> i32 {
         next_id: 0,
         asked: None,
         wide: 0,
+        route_frame: false,
         pic_at: api.now(),
         pic_tries: 0,
         busy: None,

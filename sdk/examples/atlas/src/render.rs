@@ -5,7 +5,7 @@
 use crate::scene::{self, Rec, Scene};
 use cmf_wp2_ui::Surface;
 use cmf_wp2_ui::color::{Rgb, rgb565};
-use cmf_wp2_ui::draw::{disc, line};
+use cmf_wp2_ui::draw::{arc, disc, line};
 use cmf_wp2_ui::font;
 use cmf_wp2_ui::motion::{angle, cos, isqrt, sin};
 
@@ -306,6 +306,76 @@ fn text_along(s: &mut Dyn, cx: i32, cy: i32, t: &str, a: u16, c: u16) {
     }
 }
 
+// --- the area we are in, along the rim right of the watch's clock (Home): a bus ride's "where am I"
+
+/// The area's name round `at` (frame metres): the nearest suburb, neighbourhood, village or town of the scene, within
+/// 4 km.
+pub fn area_name(sc: &Scene, at: (i32, i32)) -> Option<&str> {
+    let mut best: Option<(i64, &str)> = None;
+    for r in sc.recs() {
+        if let Rec::Label {
+            class: scene::PLACE,
+            x,
+            y,
+            text,
+            ..
+        } = r
+        {
+            let (dx, dy) = (i64::from(x - at.0), i64::from(y - at.1));
+            let d = dx * dx + dy * dy;
+            if d < 4000 * 4000 && !text.is_empty() && best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, text));
+            }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// The panel's centre and the radius of the rim text's middle.
+const RIM: (i32, i32, i32) = (233, 233, 215);
+/// Where the rim text starts, turns (y down, 0 at 3 o'clock): ~12° past 12 o'clock, clear of the clock.
+const RIM_FROM: u16 = 49152 + 2200;
+/// The rim text's longest run, px (~45°).
+const RIM_W: i32 = 168;
+
+/// `t` small along the rim from RIM_FROM clockwise, each letter turned to the edge; cut with … past RIM_W.
+pub fn rim_text(s: &mut impl Surface, t: &str, c: u16) {
+    let mut d: &mut dyn Surface = s;
+    let ell = "\u{2026}";
+    let mut end = t.len();
+    if small_width(t) > RIM_W {
+        end = t
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| small_width(&t[..i]) + small_width(ell) <= RIM_W)
+            .last()
+            .unwrap_or(0);
+    }
+    let (cx, cy, r) = RIM;
+    // a dark band under it, as the buttons have: readable over any street or name, ends rounded
+    let total = small_width(&t[..end]) + if end < t.len() { small_width(ell) } else { 0 };
+    let turns = |px: i32| (px * 65536 / (628 * r / 100)) as u32;
+    let band = Rgb(0x10, 0x10, 0x10);
+    let from = RIM_FROM.wrapping_sub(turns(6) as u16);
+    arc(&mut d, cx, cy, r - 13, r + 13, from, turns(total + 12), band, None, BG);
+    for e in [from, from.wrapping_add(turns(total + 12) as u16)] {
+        disc(&mut d, cx + ((r * cos(e)) >> 14), cy + ((r * sin(e)) >> 14), 13, band, BG);
+    }
+    let mut at = 0;
+    for part in [&t[..end], if end < t.len() { ell } else { "" }] {
+        for (i, ch) in part.char_indices() {
+            let g = &part[i..i + ch.len_utf8()];
+            let w = small_width(g);
+            // the letter's middle on the rim, its baseline along the tangent
+            let a = RIM_FROM.wrapping_add(((at + w / 2) * 65536 / (628 * r / 100)) as u16);
+            let (x, y) = (cx + (r * cos(a) >> 14), cy + (r * sin(a) >> 14));
+            let tan = a.wrapping_add(16384);
+            text_along(&mut d, x, y, g, tan, c);
+            at += w;
+        }
+    }
+}
+
 // --- labels placed as the map is, not as the panel is: each where its place on the map puts it, the same frame
 // after frame. Those just past the panel's edge are placed too (not drawn), so one coming in finds its spot as it
 // was; one under a button keeps its spot unseen (the labels it covers stay hidden, not shuffled in and out).
@@ -406,7 +476,7 @@ fn shows_name(class: u8, k: i32) -> bool {
 }
 
 /// The pins drawn last: (panel point, frame point), for a tap on one.
-const MAX_PINS: usize = 16;
+const MAX_PINS: usize = 32;
 static mut N_PINS: usize = 0;
 
 fn pins() -> (&'static mut [((i16, i16), (i32, i32)); MAX_PINS], &'static mut usize) {
@@ -698,38 +768,78 @@ fn place_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
     // places of interest: a pin coloured by kind, the name to its right in that colour; the searched places first
     // and at any zoom, the others from close enough; before the street names (a name slides along its street to
     // clear a pin, a pin can't move)
+    // Zoomed out, a place whose pin and name don't fit among the others keeps a dot in its colour (a second pass,
+    // after every name that fits): zooming never takes a place off the map, only its name.
     let mut shown = 0;
+    let mut named = [0u64; MAX_POIS / 64];
     for searched in [true, false] {
         if !searched && (v.k < 80 || !unsafe { POIS }) {
             break;
         }
-        for r in sc.recs() {
-            if let Rec::Label {
-                class, x, y, text, ..
-            } = r
-            {
+        for dots in [false, true] {
+            let mut i = 0;
+            for r in sc.recs() {
+                let Rec::Label {
+                    class, x, y, text, ..
+                } = r
+                else {
+                    continue;
+                };
                 let Some(kind) = scene::poi_kind(class) else {
                     continue;
                 };
                 if (usize::from(kind) == KINDS.len() - 1) != searched {
                     continue;
                 }
+                let (k, bit) = (i / 64 % named.len(), 1u64 << (i % 64));
+                i += 1;
                 let p = v.px((x, y));
-                let w = font::width(text).min(150);
-                let b = [(p.0 - 12, p.1 - 27, p.0 + 15 + w, p.1 + 5)];
-                if near_panel(p) && take(&b) && seen(keep, &b) {
-                    let c = KINDS[usize::from(kind).min(KINDS.len() - 1)];
+                if !near_panel(p) {
+                    continue;
+                }
+                let c = KINDS[usize::from(kind).min(KINDS.len() - 1)];
+                if !dots {
+                    let w = font::width(text).min(150);
+                    let b = [(p.0 - 12, p.1 - 27, p.0 + 15 + w, p.1 + 5)];
+                    if !take(&b) {
+                        continue;
+                    }
+                    named[k] |= bit;
+                    if !seen(keep, &b) {
+                        continue;
+                    }
                     pin_dyn(s, p.0, p.1, c);
                     font::fitted(s, p.0 + 12, p.1 - 20, text, 150, c.rgb565());
-                    if shown < MAX_PINS {
-                        pins().0[shown] = ((p.0 as i16, p.1 as i16), (x, y));
-                        shown += 1;
-                        *pins().1 = shown;
+                } else {
+                    if named[k] & bit != 0 {
+                        continue;
                     }
+                    let b = [(p.0 - 7, p.1 - 7, p.0 + 7, p.1 + 7)];
+                    if !take(&b) || !seen(keep, &b) {
+                        continue;
+                    }
+                    dot_dyn(s, p.0, p.1, c);
+                }
+                if shown < MAX_PINS {
+                    // a dot's tap finds it as a pin's (13 px under the head)
+                    let py = if dots { p.1 + 13 } else { p.1 };
+                    pins().0[shown] = ((p.0 as i16, py as i16), (x, y));
+                    shown += 1;
+                    *pins().1 = shown;
                 }
             }
         }
+        named = [0; MAX_POIS / 64];
     }
+}
+
+/// Places of interest a frame tells apart (named or a dot); past it the count wraps (a dot may be left out).
+const MAX_POIS: usize = 512;
+
+/// A place whose name didn't fit: a dot in its colour, white in the middle.
+fn dot_dyn(s: &mut Dyn, x: i32, y: i32, c: Rgb) {
+    disc(s, x, y, 6, c, BG);
+    disc(s, x, y, 2, Rgb(0xFF, 0xFF, 0xFF), c);
 }
 
 fn street_labels(s: &mut Dyn, sc: &Scene, v: &View, keep: &[Box4]) {
